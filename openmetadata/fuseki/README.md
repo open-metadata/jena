@@ -69,6 +69,14 @@ It also advertises the dataset's guarantees on `OPTIONS /<dataset>/data` (`X-Ope
 which OpenMetadata reads before indexing. OpenMetadata works without the extension and logs which
 guarantees are missing.
 
+It also adds per-request Policy AST query filtering (`PolicyFilteredQuery` + in-memory `AuthIndex`):
+when a SPARQL query carries the `X-OpenMetadata-Policy-Ast` header (canonical JSON AST from
+OpenMetadata's `FusekiPolicyAstRenderer`), the extension evaluates it against inverted attribute
+bitsets synchronized with TDB2 MVCC transactions and enforces visibility at TDB2 `NodeId` scan level
+(falling back to a `DatasetGraphWrapperView` for property paths, `DESCRIBE`, `FROM`/`FROM NAMED`,
+and non-TDB2 datasets). Queries without the header execute unchanged. Support is advertised as
+`X-OpenMetadata-Policy-Ast: 1` on `OPTIONS /<dataset>/data`.
+
 When `OPENMETADATA_EXTENSION_ENABLED` is not `true`, the server runs with exactly the stock launch
 command: the extension's classes are never loaded.
 

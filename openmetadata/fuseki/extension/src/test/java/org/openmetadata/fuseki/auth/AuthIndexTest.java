@@ -1,0 +1,243 @@
+/*
+ *  Copyright 2026 Collate
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+package org.openmetadata.fuseki.auth;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import java.util.Iterator;
+import java.util.List;
+import java.util.function.Predicate;
+import org.apache.jena.atlas.iterator.Iter;
+import org.apache.jena.atlas.lib.tuple.Tuple;
+import org.apache.jena.atlas.lib.tuple.TupleFactory;
+import org.apache.jena.datatypes.xsd.XSDDatatype;
+import org.apache.jena.graph.Node;
+import org.apache.jena.graph.NodeFactory;
+import org.apache.jena.query.Dataset;
+import org.apache.jena.query.ReadWrite;
+import org.apache.jena.sparql.core.DatasetGraph;
+import org.apache.jena.sparql.core.Quad;
+import org.apache.jena.tdb2.TDB2Factory;
+import org.apache.jena.tdb2.store.DatasetGraphTDB;
+import org.apache.jena.tdb2.store.NodeId;
+import org.apache.jena.tdb2.store.nodetable.NodeTable;
+import org.apache.jena.tdb2.sys.TDBInternal;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class AuthIndexTest {
+  private static final String BASE = "https://open-metadata.org/";
+  private static final String OM = "https://open-metadata.org/ontology/";
+  private static final String RDFS_LABEL = "http://www.w3.org/2000/01/rdf-schema#label";
+  private static final Node GRAPH = NodeFactory.createURI(BASE + "graph/knowledge");
+
+  @TempDir private Path tempDir;
+
+  @Test
+  void indexesAllPolicyAstAttributeFamiliesAndSubResources() {
+    final Dataset dataset = TDB2Factory.connectDataset(tempDir.resolve("tdb").toString());
+    try {
+      final String tableA = BASE + "entity/table/11111111-1111-1111-1111-111111111111";
+      final String tableB = BASE + "entity/table/22222222-2222-2222-2222-222222222222";
+      final String termG = BASE + "entity/glossaryTerm/33333333-3333-3333-3333-333333333333";
+      final String userAdmin = BASE + "entity/user/44444444-4444-4444-4444-444444444444";
+      final String userBot = BASE + "entity/user/55555555-5555-5555-5555-555555555555";
+      final String teamEng = BASE + "entity/team/66666666-6666-6666-6666-666666666666";
+      final String domainSub = BASE + "entity/domain/77777777-7777-7777-7777-777777777777";
+      final String svcSnowflake = BASE + "entity/databaseService/88888888-8888-8888-8888-888888888888";
+      final String tagPii = BASE + "entity/tag/99999999-9999-9999-9999-999999999999";
+      final String tagGold = BASE + "entity/tag/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+      final String tagSvc = BASE + "entity/tag/bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+      final String colA = BASE + "column/svc.db.schema.tableA.ssn";
+      final String childColA = BASE + "column/svc.db.schema.tableA.ssn.raw";
+      final String lifecycleA = BASE + "lifecycle/11111111-1111-1111-1111-111111111111";
+      final String ontologyTable = OM + "Table";
+
+      dataset.begin(ReadWrite.WRITE);
+      try {
+        final DatasetGraph dsg = dataset.asDatasetGraph();
+        // Table A: team owner, nested domain "Eng.Core".Data.Payments, column-only PII tag,
+        // certification Gold, service Snowflake (prod, svcTag), lifecycle sub-resource
+        add(dsg, tableA, OM + "hasOwner", teamEng);
+        add(dsg, tableA, OM + "belongsToDomain", domainSub);
+        addLiteral(dsg, domainSub, OM + "fullyQualifiedName", "\"Eng.Core\".Data.Payments");
+        add(dsg, tableA, OM + "hasColumn", colA);
+        add(dsg, colA, OM + "hasChildColumn", childColA);
+        add(dsg, childColA, OM + "hasTag", tagPii);
+        addLiteral(dsg, tagPii, OM + "tagFQN", "PII.Sensitive");
+        add(dsg, tableA, OM + "hasCertification", tagGold);
+        addLiteral(dsg, tagGold, OM + "tagFQN", "Certification.Gold");
+        add(dsg, tableA, OM + "belongsToService", svcSnowflake);
+        addLiteral(dsg, svcSnowflake, OM + "serviceType", "Snowflake");
+        addLiteral(dsg, svcSnowflake, RDFS_LABEL, "prod_snowflake");
+        addLiteral(dsg, svcSnowflake, OM + "environment", "prod");
+        add(dsg, svcSnowflake, OM + "hasTag", tagSvc);
+        addLiteral(dsg, tagSvc, OM + "tagFQN", "Service.Critical");
+        add(dsg, tableA, OM + "hasLifeCycle", lifecycleA);
+
+        // Table B: no owner, no domain, plain table
+        addLiteral(dsg, tableB, RDFS_LABEL, "unowned_table");
+
+        // GlossaryTerm G: reviewed by userAdmin
+        add(dsg, termG, OM + "hasReviewer", userAdmin);
+
+        // Users: admin and bot flags
+        addBool(dsg, userAdmin, OM + "isAdmin", true);
+        addBool(dsg, userBot, OM + "isBot", true);
+
+        // Non-entity ontology triple
+        add(dsg, ontologyTable, RDFS_LABEL, OM + "DataAsset");
+        dataset.commit();
+      } finally {
+        dataset.end();
+      }
+
+      dataset.begin(ReadWrite.READ);
+      try {
+        final DatasetGraph dsg = dataset.asDatasetGraph();
+        final DatasetGraphTDB tdb = TDBInternal.getDatasetGraphTDB(dsg);
+        final AuthIndex index = AuthIndex.build(dsg, tdb);
+
+        assertTrue(index.supportsNodeIdFiltering());
+        assertTrue(index.evaluate(new PolicyAst.Attr("type", "table")).allowsUri(tableA));
+        assertFalse(index.evaluate(new PolicyAst.Attr("type", "table")).allowsUri(termG));
+
+        assertTrue(
+            index
+                .evaluate(new PolicyAst.Attr("owner", "66666666-6666-6666-6666-666666666666"))
+                .allowsUri(tableA));
+        assertTrue(index.evaluate(new PolicyAst.Attr("ownerType", "team")).allowsUri(tableA));
+        assertFalse(index.evaluate(new PolicyAst.Attr("noOwner", "true")).allowsUri(tableA));
+        assertTrue(index.evaluate(new PolicyAst.Attr("noOwner", "true")).allowsUri(tableB));
+
+        // Domain exact & quote-aware domainTree ancestor prefixes
+        assertTrue(
+            index
+                .evaluate(new PolicyAst.Attr("domain", "\"Eng.Core\".Data.Payments"))
+                .allowsUri(tableA));
+        assertFalse(index.evaluate(new PolicyAst.Attr("domain", "\"Eng.Core\"")).allowsUri(tableA));
+        assertTrue(
+            index.evaluate(new PolicyAst.Attr("domainTree", "\"Eng.Core\"")).allowsUri(tableA));
+        assertTrue(
+            index
+                .evaluate(new PolicyAst.Attr("domainTree", "\"Eng.Core\".Data"))
+                .allowsUri(tableA));
+        assertTrue(
+            index
+                .evaluate(new PolicyAst.Attr("domainTree", "\"Eng.Core\".Data.Payments"))
+                .allowsUri(tableA));
+        assertTrue(index.evaluate(new PolicyAst.Attr("noDomain", "true")).allowsUri(tableB));
+        assertFalse(index.evaluate(new PolicyAst.Attr("noDomain", "true")).allowsUri(tableA));
+
+        // Column-only nested tag propagated to Table A
+        assertTrue(index.evaluate(new PolicyAst.Attr("tag", "PII.Sensitive")).allowsUri(tableA));
+        assertFalse(index.evaluate(new PolicyAst.Attr("tag", "PII.Sensitive")).allowsUri(tableB));
+
+        // Reviewer, certification, service attributes, admin/bot flags
+        assertTrue(
+            index
+                .evaluate(new PolicyAst.Attr("reviewer", "44444444-4444-4444-4444-444444444444"))
+                .allowsUri(termG));
+        assertTrue(
+            index.evaluate(new PolicyAst.Attr("cert", "Certification.Gold")).allowsUri(tableA));
+        assertTrue(index.evaluate(new PolicyAst.Attr("svcType", "Snowflake")).allowsUri(tableA));
+        assertTrue(
+            index.evaluate(new PolicyAst.Attr("svcName", "prod_snowflake")).allowsUri(tableA));
+        assertTrue(
+            index.evaluate(new PolicyAst.Attr("svcTag", "Service.Critical")).allowsUri(tableA));
+        assertTrue(index.evaluate(new PolicyAst.Attr("svcEnv", "prod")).allowsUri(tableA));
+        assertTrue(index.evaluate(new PolicyAst.Attr("isAdmin", "true")).allowsUri(userAdmin));
+        assertFalse(index.evaluate(new PolicyAst.Attr("isAdmin", "true")).allowsUri(userBot));
+        assertTrue(index.evaluate(new PolicyAst.Attr("isBot", "true")).allowsUri(userBot));
+
+        // Unknown family fails closed
+        assertFalse(index.evaluate(new PolicyAst.Attr("unknownFamily", "x")).allowsUri(tableA));
+
+        // Owned sub-resources inherit owning entity visibility; ontology URIs stay visible
+        final PolicyAst denyPii =
+            new PolicyAst.Not(new PolicyAst.Attr("tag", "PII.Sensitive"));
+        final AuthIndex.AuthDecision decision = index.evaluate(denyPii);
+        assertFalse(decision.allowsUri(tableA));
+        assertFalse(decision.allowsUri(colA));
+        assertFalse(decision.allowsUri(childColA));
+        assertFalse(decision.allowsUri(lifecycleA));
+        assertTrue(decision.allowsUri(tableB));
+        assertTrue(decision.allowsUri(ontologyTable));
+
+        // Differential parity: Quad filter and TDB2 NodeId tuple filter agree on every quad
+        final Predicate<Tuple<NodeId>> nodeIdFilter = decision.nodeIdTupleFilter();
+        final NodeTable nodeTable = tdb.getQuadTable().getNodeTupleTable().getNodeTable();
+        final Iterator<Quad> quads = dsg.find();
+        try {
+          while (quads.hasNext()) {
+            final Quad quad = quads.next();
+            final Tuple<NodeId> tuple =
+                TupleFactory.tuple(
+                    nodeTable.getNodeIdForNode(quad.getGraph()),
+                    nodeTable.getNodeIdForNode(quad.getSubject()),
+                    nodeTable.getNodeIdForNode(quad.getPredicate()),
+                    nodeTable.getNodeIdForNode(quad.getObject()));
+            assertEquals(
+                decision.allowsQuad(quad),
+                nodeIdFilter.test(tuple),
+                "Mismatch between Quad filter and NodeId filter for " + quad);
+          }
+        } finally {
+          Iter.close(quads);
+        }
+      } finally {
+        dataset.end();
+      }
+    } finally {
+      dataset.close();
+    }
+  }
+
+  @Test
+  void domainTreePrefixesRespectQuotedSegments() {
+    assertEquals(
+        List.of("Engineering", "Engineering.Data", "Engineering.Data.Payments"),
+        EntityUriClassifier.domainTreePrefixes("Engineering.Data.Payments"));
+    assertEquals(
+        List.of("\"Eng.Core\"", "\"Eng.Core\".Data", "\"Eng.Core\".Data.Sales"),
+        EntityUriClassifier.domainTreePrefixes("\"Eng.Core\".Data.Sales"));
+    assertEquals(List.of(), EntityUriClassifier.domainTreePrefixes(""));
+  }
+
+  private static void add(
+      final DatasetGraph dsg, final String s, final String p, final String o) {
+    dsg.add(
+        GRAPH, NodeFactory.createURI(s), NodeFactory.createURI(p), NodeFactory.createURI(o));
+  }
+
+  private static void addLiteral(
+      final DatasetGraph dsg, final String s, final String p, final String literal) {
+    dsg.add(
+        GRAPH,
+        NodeFactory.createURI(s),
+        NodeFactory.createURI(p),
+        NodeFactory.createLiteralString(literal));
+  }
+
+  private static void addBool(
+      final DatasetGraph dsg, final String s, final String p, final boolean value) {
+    dsg.add(
+        GRAPH,
+        NodeFactory.createURI(s),
+        NodeFactory.createURI(p),
+        NodeFactory.createLiteralDT(Boolean.toString(value), XSDDatatype.XSDboolean));
+  }
+}
