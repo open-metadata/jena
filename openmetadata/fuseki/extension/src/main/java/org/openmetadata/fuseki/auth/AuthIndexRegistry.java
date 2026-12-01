@@ -84,7 +84,9 @@ public final class AuthIndexRegistry {
       } else {
         result = AuthIndex.build(dataset, tdb);
         final long writeGenAfterBuild = entry.writeGeneration.get();
-        if (shouldCache(existing, tdb, tdbDataVersion, writeGenBeforeBuild, writeGenAfterBuild)) {
+        final DatasetGraphTDB currentTdb = TDBInternal.getDatasetGraphTDB(dataset);
+        if (shouldCache(
+            existing, tdb, currentTdb, tdbDataVersion, writeGenBeforeBuild, writeGenAfterBuild)) {
           entry.snapshot = new Snapshot(tdb, tdbDataVersion, writeGenAfterBuild, result);
         }
       }
@@ -110,15 +112,17 @@ public final class AuthIndexRegistry {
     return matched;
   }
 
-  private static boolean shouldCache(
+  static boolean shouldCache(
       final Snapshot existing,
       final DatasetGraphTDB tdb,
+      final DatasetGraphTDB currentTdb,
       final long tdbDataVersion,
       final long writeGenBeforeBuild,
       final long writeGenAfterBuild) {
     final boolean cacheable;
     if (tdb != null) {
-      if (tdbDataVersion < 0) {
+      if (tdbDataVersion < 0 || (currentTdb != null && currentTdb != tdb)) {
+        // Never let a retired pre-compaction TDB2 instance overwrite the cache of the active one.
         cacheable = false;
       } else if (existing != null && existing.tdbInstance() == tdb) {
         // Never overwrite a newer MVCC snapshot with an older long-running read transaction.
@@ -159,6 +163,6 @@ public final class AuthIndexRegistry {
     private volatile Snapshot snapshot;
   }
 
-  private record Snapshot(
+  record Snapshot(
       DatasetGraphTDB tdbInstance, long tdbDataVersion, long writeGeneration, AuthIndex index) {}
 }

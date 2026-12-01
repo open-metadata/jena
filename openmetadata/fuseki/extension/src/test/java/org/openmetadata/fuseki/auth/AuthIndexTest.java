@@ -217,6 +217,34 @@ class AuthIndexTest {
     assertEquals(List.of(), EntityUriClassifier.domainTreePrefixes(""));
   }
 
+  @Test
+  void retiredPreCompactionTdbInstanceNeverOverwritesActiveInstanceCache() {
+    final Dataset oldDs = TDB2Factory.connectDataset(tempDir.resolve("tdb-old").toString());
+    final Dataset newDs = TDB2Factory.connectDataset(tempDir.resolve("tdb-new").toString());
+    try {
+      final DatasetGraphTDB oldTdb = TDBInternal.getDatasetGraphTDB(oldDs.asDatasetGraph());
+      final DatasetGraphTDB newTdb = TDBInternal.getDatasetGraphTDB(newDs.asDatasetGraph());
+      final AuthIndexRegistry.Snapshot cachedNewV1 =
+          new AuthIndexRegistry.Snapshot(newTdb, 1L, 0L, null);
+
+      // Reader 1 on retired pre-compaction (old, 0) while active TDB is now new: MUST NOT replace
+      // (new, 1)
+      assertFalse(AuthIndexRegistry.shouldCache(cachedNewV1, oldTdb, newTdb, 0L, 0L, 0L));
+      // Reader 3 on (new, 0) while cache still holds (new, 1): MUST NOT regress to (new, 0)
+      assertFalse(AuthIndexRegistry.shouldCache(cachedNewV1, newTdb, newTdb, 0L, 0L, 0L));
+      // Newer snapshot (new, 2) on active TDB: allowed to advance the cache
+      assertTrue(AuthIndexRegistry.shouldCache(cachedNewV1, newTdb, newTdb, 2L, 0L, 0L));
+      // First reader on active compacted instance replacing an older instance's cache entry:
+      // allowed
+      final AuthIndexRegistry.Snapshot cachedOldV5 =
+          new AuthIndexRegistry.Snapshot(oldTdb, 5L, 0L, null);
+      assertTrue(AuthIndexRegistry.shouldCache(cachedOldV5, newTdb, newTdb, 0L, 0L, 0L));
+    } finally {
+      oldDs.close();
+      newDs.close();
+    }
+  }
+
   private static void add(
       final DatasetGraph dsg, final String s, final String p, final String o) {
     dsg.add(
