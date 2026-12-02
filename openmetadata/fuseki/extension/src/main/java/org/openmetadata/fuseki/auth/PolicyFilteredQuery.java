@@ -20,7 +20,9 @@ import org.apache.jena.atlas.lib.Pair;
 import org.apache.jena.fuseki.servlets.HttpAction;
 import org.apache.jena.fuseki.servlets.SPARQL_QueryDataset;
 import org.apache.jena.fuseki.servlets.ServletOps;
+import org.apache.jena.query.ARQ;
 import org.apache.jena.query.Query;
+import org.apache.jena.query.SortCondition;
 import org.apache.jena.sparql.core.DatasetGraph;
 import org.apache.jena.sparql.core.DynamicDatasets;
 import org.apache.jena.sparql.core.TriplePath;
@@ -31,12 +33,15 @@ import org.apache.jena.sparql.expr.ExprFunction;
 import org.apache.jena.sparql.expr.ExprFunctionOp;
 import org.apache.jena.sparql.expr.ExprList;
 import org.apache.jena.sparql.syntax.Element;
+import org.apache.jena.sparql.syntax.ElementAssign;
 import org.apache.jena.sparql.syntax.ElementBind;
+import org.apache.jena.sparql.syntax.ElementExists;
 import org.apache.jena.sparql.syntax.ElementFilter;
 import org.apache.jena.sparql.syntax.ElementGroup;
 import org.apache.jena.sparql.syntax.ElementLateral;
 import org.apache.jena.sparql.syntax.ElementMinus;
 import org.apache.jena.sparql.syntax.ElementNamedGraph;
+import org.apache.jena.sparql.syntax.ElementNotExists;
 import org.apache.jena.sparql.syntax.ElementOptional;
 import org.apache.jena.sparql.syntax.ElementPathBlock;
 import org.apache.jena.sparql.syntax.ElementService;
@@ -130,6 +135,11 @@ public final class PolicyFilteredQuery extends SPARQL_QueryDataset {
   protected QueryExec createQueryExec(
       final HttpAction action, final Query query, final DatasetGraph dataset) {
     final QueryExec qExec = super.createQueryExec(action, query, dataset);
+    if (action.getRequest().getAttribute(ATTR_POLICY_AST) != null) {
+      // Disable federated HTTP SERVICE clauses when a Policy AST is enforced so a restricted
+      // caller cannot call back into the local Fuseki endpoint without the Policy AST header.
+      qExec.getContext().set(ARQ.httpServiceAllowed, false);
+    }
     final AuthIndex.AuthDecision tdbDecision =
         (AuthIndex.AuthDecision) action.getRequest().getAttribute(ATTR_TDB_DECISION);
     if (tdbDecision != null) {
@@ -158,6 +168,20 @@ public final class PolicyFilteredQuery extends SPARQL_QueryDataset {
     }
     if (query.getQueryPattern() != null) {
       inspectElement(query.getQueryPattern(), requiresWrapper);
+    }
+    if (!requiresWrapper.get() && query.hasGroupBy() && query.getGroupBy() != null) {
+      query
+          .getGroupBy()
+          .getExprs()
+          .values()
+          .forEach(expr -> inspectExpr(expr, requiresWrapper));
+    }
+    if (!requiresWrapper.get() && query.hasOrderBy() && query.getOrderBy() != null) {
+      for (final SortCondition condition : query.getOrderBy()) {
+        if (condition != null) {
+          inspectExpr(condition.getExpression(), requiresWrapper);
+        }
+      }
     }
     if (!requiresWrapper.get() && query.hasHaving()) {
       for (final Expr expr : query.getHavingExprs()) {
@@ -241,6 +265,21 @@ public final class PolicyFilteredQuery extends SPARQL_QueryDataset {
           @Override
           public void visit(final ElementBind el) {
             inspectExpr(el.getExpr(), requiresWrapper);
+          }
+
+          @Override
+          public void visit(final ElementAssign el) {
+            inspectExpr(el.getExpr(), requiresWrapper);
+          }
+
+          @Override
+          public void visit(final ElementExists el) {
+            inspectElement(el.getElement(), requiresWrapper);
+          }
+
+          @Override
+          public void visit(final ElementNotExists el) {
+            inspectElement(el.getElement(), requiresWrapper);
           }
         });
   }

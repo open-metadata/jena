@@ -154,11 +154,15 @@ class AuthIndexTest {
         assertTrue(
             index.evaluate(new PolicyAst.Attr("cert", "Certification.Gold")).allowsUri(tableA));
         assertTrue(index.evaluate(new PolicyAst.Attr("svcType", "Snowflake")).allowsUri(tableA));
+        assertTrue(index.evaluate(new PolicyAst.Attr("svcType", "snowflake")).allowsUri(tableA));
+        assertTrue(index.evaluate(new PolicyAst.Attr("svcType", "SNOWFLAKE")).allowsUri(tableA));
         assertTrue(
             index.evaluate(new PolicyAst.Attr("svcName", "prod_snowflake")).allowsUri(tableA));
         assertTrue(
             index.evaluate(new PolicyAst.Attr("svcTag", "Service.Critical")).allowsUri(tableA));
         assertTrue(index.evaluate(new PolicyAst.Attr("svcEnv", "prod")).allowsUri(tableA));
+        assertTrue(index.evaluate(new PolicyAst.Attr("svcEnv", "PROD")).allowsUri(tableA));
+        assertTrue(index.evaluate(new PolicyAst.Attr("svcEnv", "Prod")).allowsUri(tableA));
         assertTrue(index.evaluate(new PolicyAst.Attr("isAdmin", "true")).allowsUri(userAdmin));
         assertFalse(index.evaluate(new PolicyAst.Attr("isAdmin", "true")).allowsUri(userBot));
         assertTrue(index.evaluate(new PolicyAst.Attr("isBot", "true")).allowsUri(userBot));
@@ -242,6 +246,72 @@ class AuthIndexTest {
     } finally {
       oldDs.close();
       newDs.close();
+    }
+  }
+
+  @Test
+  void registersBlankNodeEntityObjectsAndArbitraryDepthNestedColumnTagsAndOwnership() {
+    final Dataset dataset = TDB2Factory.connectDataset(tempDir.resolve("tdb-deep").toString());
+    try {
+      final String tableDeep = BASE + "entity/table/deadbeef-0000-0000-0000-000000000001";
+      final String tableBnodeOnly = BASE + "entity/table/deadbeef-0000-0000-0000-000000000002";
+      final String tagPii = BASE + "entity/tag/deadbeef-0000-0000-0000-000000000099";
+      final Node bnode = NodeFactory.createBlankNode("b0");
+
+      dataset.begin(ReadWrite.WRITE);
+      try {
+        final DatasetGraph dsg = dataset.asDatasetGraph();
+        // Entity appearing ONLY as object of a blank-node subject triple
+        dsg.add(
+            GRAPH,
+            bnode,
+            NodeFactory.createURI(OM + "references"),
+            NodeFactory.createURI(tableBnodeOnly));
+
+        // 10-level deep nested column hierarchy (past old depth 8 cap)
+        String parent = tableDeep;
+        String deepestCol = null;
+        for (int depth = 1; depth <= 10; depth++) {
+          final String col = BASE + "column/svc.db.schema.deep.c" + depth;
+          add(dsg, parent, depth == 1 ? OM + "hasColumn" : OM + "hasChildColumn", col);
+          parent = col;
+          deepestCol = col;
+        }
+        add(dsg, deepestCol, OM + "hasTag", tagPii);
+        addLiteral(dsg, tagPii, OM + "tagFQN", "PII.Sensitive");
+        dataset.commit();
+      } finally {
+        dataset.end();
+      }
+
+      dataset.begin(ReadWrite.READ);
+      try {
+        final DatasetGraph dsg = dataset.asDatasetGraph();
+        final DatasetGraphTDB tdb = TDBInternal.getDatasetGraphTDB(dsg);
+        final AuthIndex index = AuthIndex.build(dsg, tdb);
+        final NodeTable nodeTable = tdb.getQuadTable().getNodeTupleTable().getNodeTable();
+
+        // Blank-node entity object must be registered in controlled NodeIds so FALSE hides it
+        final AuthIndex.AuthDecision denyAll = index.evaluate(PolicyAst.FALSE);
+        assertFalse(denyAll.allowsUri(tableBnodeOnly));
+        final Tuple<NodeId> bnodeTuple =
+            TupleFactory.tuple(
+                nodeTable.getNodeIdForNode(GRAPH),
+                nodeTable.getNodeIdForNode(bnode),
+                nodeTable.getNodeIdForNode(NodeFactory.createURI(OM + "references")),
+                nodeTable.getNodeIdForNode(NodeFactory.createURI(tableBnodeOnly)));
+        assertFalse(denyAll.nodeIdTupleFilter().test(bnodeTuple));
+
+        // 10th-level nested column tag must propagate to tableDeep AND inherit deny ownership
+        final AuthIndex.AuthDecision denyPii =
+            index.evaluate(new PolicyAst.Not(new PolicyAst.Attr("tag", "PII.Sensitive")));
+        assertFalse(denyPii.allowsUri(tableDeep));
+        assertFalse(denyPii.allowsUri(BASE + "column/svc.db.schema.deep.c10"));
+      } finally {
+        dataset.end();
+      }
+    } finally {
+      dataset.close();
     }
   }
 

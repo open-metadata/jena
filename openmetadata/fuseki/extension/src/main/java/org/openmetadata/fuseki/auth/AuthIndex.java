@@ -19,6 +19,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -91,8 +92,6 @@ public final class AuthIndex {
           OM_NS + "hasTableConstraint",
           OM_NS + "hasLineageDetails",
           OM_NS + "hasColumnLineage");
-
-  private static final int MAX_HIERARCHY_DEPTH = 8;
 
   private final int entityCount;
   private final Map<String, Integer> controlledUris;
@@ -214,8 +213,15 @@ public final class AuthIndex {
 
   private BitSet lookup(final String family, final String value) {
     final Map<String, BitSet> values = invertedIndex.get(family);
-    final BitSet stored = values == null ? null : values.get(value);
+    final String normalized = normalizeAttributeValue(family, value);
+    final BitSet stored = values == null ? null : values.get(normalized);
     return stored == null ? new BitSet() : (BitSet) stored.clone();
+  }
+
+  private static String normalizeAttributeValue(final String family, final String value) {
+    return ("svcType".equals(family) || "svcEnv".equals(family)) && value != null
+        ? value.toLowerCase(Locale.ROOT)
+        : value;
   }
 
   private BitSet allEntities() {
@@ -316,26 +322,25 @@ public final class AuthIndex {
       final Node subject = quad.getSubject();
       final Node predicate = quad.getPredicate();
       final Node object = quad.getObject();
-      if (!subject.isURI() || !predicate.isURI()) {
-        return;
-      }
-      final String sUri = subject.getURI();
-      final String pUri = predicate.getURI();
-      final Integer sEntityId = registerIfEntity(sUri);
       final Integer oEntityId = object.isURI() ? registerIfEntity(object.getURI()) : null;
+      if (subject.isURI() && predicate.isURI()) {
+        final String sUri = subject.getURI();
+        final String pUri = predicate.getURI();
+        final Integer sEntityId = registerIfEntity(sUri);
 
-      collectResourceMetadata(sUri, pUri, object);
-      if (object.isURI()) {
-        final String oUri = object.getURI();
-        if (CHILD_TAG_PROPAGATION_PREDICATES.contains(pUri)) {
-          addToSetMap(childTagChildren, sUri, oUri);
+        collectResourceMetadata(sUri, pUri, object);
+        if (object.isURI()) {
+          final String oUri = object.getURI();
+          if (CHILD_TAG_PROPAGATION_PREDICATES.contains(pUri)) {
+            addToSetMap(childTagChildren, sUri, oUri);
+          }
+          if (OWNED_SUBRESOURCE_PREDICATES.contains(pUri) && oEntityId == null) {
+            addToSetMap(ownedChildren, sUri, oUri);
+          }
         }
-        if (OWNED_SUBRESOURCE_PREDICATES.contains(pUri) && oEntityId == null) {
-          addToSetMap(ownedChildren, sUri, oUri);
+        if (sEntityId != null) {
+          collectEntityAttribute(sEntityId, pUri, object);
         }
-      }
-      if (sEntityId != null) {
-        collectEntityAttribute(sEntityId, pUri, object);
       }
     }
 
@@ -506,27 +511,24 @@ public final class AuthIndex {
       entityIds.forEach(
           (entityUri, entityId) -> {
             final Set<String> directChildren = childTagChildren.get(entityUri);
-            if (directChildren == null || directChildren.isEmpty()) {
-              return;
-            }
-            final Set<String> visited = new HashSet<>();
-            final Deque<DepthNode> queue = new ArrayDeque<>();
-            for (final String child : directChildren) {
-              if (visited.add(child)) {
-                queue.addLast(new DepthNode(child, 1));
-              }
-            }
-            while (!queue.isEmpty()) {
-              final DepthNode current = queue.removeFirst();
-              for (final String tagUri : resourceTagLinks.getOrDefault(current.uri(), Set.of())) {
-                for (final String tagFqn : resolveTagFqns(tagUri)) {
-                  index("tag", tagFqn, entityId);
+            if (directChildren != null && !directChildren.isEmpty()) {
+              final Set<String> visited = new HashSet<>();
+              final Deque<String> queue = new ArrayDeque<>();
+              for (final String child : directChildren) {
+                if (visited.add(child)) {
+                  queue.addLast(child);
                 }
               }
-              if (current.depth() < MAX_HIERARCHY_DEPTH) {
-                for (final String next : childTagChildren.getOrDefault(current.uri(), Set.of())) {
+              while (!queue.isEmpty()) {
+                final String current = queue.removeFirst();
+                for (final String tagUri : resourceTagLinks.getOrDefault(current, Set.of())) {
+                  for (final String tagFqn : resolveTagFqns(tagUri)) {
+                    index("tag", tagFqn, entityId);
+                  }
+                }
+                for (final String next : childTagChildren.getOrDefault(current, Set.of())) {
                   if (visited.add(next)) {
-                    queue.addLast(new DepthNode(next, current.depth() + 1));
+                    queue.addLast(next);
                   }
                 }
               }
@@ -594,23 +596,20 @@ public final class AuthIndex {
       entityIds.forEach(
           (entityUri, entityId) -> {
             final Set<String> directChildren = ownedChildren.get(entityUri);
-            if (directChildren == null || directChildren.isEmpty()) {
-              return;
-            }
-            final Deque<DepthNode> queue = new ArrayDeque<>();
-            for (final String child : directChildren) {
-              if (!controlled.containsKey(child)) {
-                controlled.put(child, entityId);
-                queue.addLast(new DepthNode(child, 1));
+            if (directChildren != null && !directChildren.isEmpty()) {
+              final Deque<String> queue = new ArrayDeque<>();
+              for (final String child : directChildren) {
+                if (!controlled.containsKey(child)) {
+                  controlled.put(child, entityId);
+                  queue.addLast(child);
+                }
               }
-            }
-            while (!queue.isEmpty()) {
-              final DepthNode current = queue.removeFirst();
-              if (current.depth() < MAX_HIERARCHY_DEPTH) {
-                for (final String next : ownedChildren.getOrDefault(current.uri(), Set.of())) {
+              while (!queue.isEmpty()) {
+                final String current = queue.removeFirst();
+                for (final String next : ownedChildren.getOrDefault(current, Set.of())) {
                   if (!controlled.containsKey(next)) {
                     controlled.put(next, entityId);
-                    queue.addLast(new DepthNode(next, current.depth() + 1));
+                    queue.addLast(next);
                   }
                 }
               }
@@ -640,9 +639,10 @@ public final class AuthIndex {
     }
 
     private void index(final String family, final String value, final int entityId) {
+      final String normalized = normalizeAttributeValue(family, value);
       inverted
           .computeIfAbsent(family, ignored -> new HashMap<>())
-          .computeIfAbsent(value, ignored -> new BitSet())
+          .computeIfAbsent(normalized, ignored -> new BitSet())
           .set(entityId);
     }
 
@@ -661,7 +661,5 @@ public final class AuthIndex {
       }
       return truthy;
     }
-
-    private record DepthNode(String uri, int depth) {}
   }
 }

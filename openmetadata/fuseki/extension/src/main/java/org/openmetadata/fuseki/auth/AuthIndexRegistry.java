@@ -49,21 +49,26 @@ public final class AuthIndexRegistry {
 
   /**
    * Returns an {@link AuthIndex} matching the caller's active read transaction on {@code dataset}.
-   * Rebuilds under a per-dataset lock only when the TDB2 instance, TDB2 MVCC data version, or
-   * plugin write generation has advanced.
+   * For TDB2, caches by {@code (tdbInstance, tdbDataVersion)} so concurrent readers share snapshots
+   * safely across writes and compactions. For non-TDB2 stores without an exact read-snapshot
+   * version, builds a fresh index inside the caller's read transaction so concurrent writes can
+   * never leave a stale cached index.
    */
   public AuthIndex getOrBuild(final String datasetName, final DatasetGraph dataset) {
-    final DatasetEntry entry = entryFor(normalizeName(datasetName));
     final DatasetGraphTDB tdb = TDBInternal.getDatasetGraphTDB(dataset);
-    final long tdbDataVersion = readTdbDataVersion(tdb);
-    final long writeGen = entry.writeGeneration.get();
-
-    final Snapshot existing = entry.snapshot;
     final AuthIndex resolved;
-    if (matches(existing, tdb, tdbDataVersion, writeGen)) {
-      resolved = existing.index();
+    if (tdb == null) {
+      resolved = AuthIndex.build(dataset, null);
     } else {
-      resolved = rebuildOrLoad(entry, dataset, tdb, tdbDataVersion, writeGen);
+      final DatasetEntry entry = entryFor(normalizeName(datasetName));
+      final long tdbDataVersion = readTdbDataVersion(tdb);
+      final long writeGen = entry.writeGeneration.get();
+      final Snapshot existing = entry.snapshot;
+      if (matches(existing, tdb, tdbDataVersion, writeGen)) {
+        resolved = existing.index();
+      } else {
+        resolved = rebuildOrLoad(entry, dataset, tdb, tdbDataVersion, writeGen);
+      }
     }
     return resolved;
   }

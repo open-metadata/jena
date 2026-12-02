@@ -156,6 +156,43 @@ class PolicyFilteredQueryIT {
         rawQuery("/om", "SELECT ?t WHERE { ?t a <" + OM + "Table> }", "{\"op\":\"BOGUS\"}");
     assertEquals(400, unknownOp.statusCode());
 
+    final HttpResponse<String> lenientSingleQuotes =
+        rawQuery("/om", "SELECT ?t WHERE { ?t a <" + OM + "Table> }", "{op:'TRUE'}");
+    assertEquals(400, lenientSingleQuotes.statusCode());
+
+    final HttpResponse<String> duplicateKey =
+        rawQuery(
+            "/om",
+            "SELECT ?t WHERE { ?t a <" + OM + "Table> }",
+            "{\"op\":\"FALSE\",\"op\":\"TRUE\"}");
+    assertEquals(400, duplicateKey.statusCode());
+
+    // Local SERVICE loopback must be blocked when a Policy AST is enforced
+    final String serviceBypass =
+        "SELECT ?t WHERE { SERVICE <"
+            + uri("/om/sparql")
+            + "> { ?t a <"
+            + OM
+            + "Table> } }";
+    final HttpResponse<String> serviceResp = rawQuery("/om", serviceBypass, AST_ENG_NO_PII);
+    assertTrue(
+        serviceResp.statusCode() >= 400 || extractColumn(serviceResp.body(), "t").isEmpty(),
+        "SERVICE clause under Policy AST must fail closed: status="
+            + serviceResp.statusCode()
+            + " body="
+            + serviceResp.body());
+
+    // GROUP BY with EXISTS property path must route through the filtered graph wrapper
+    final String groupByExistsPath =
+        "SELECT ?seen WHERE { BIND(1 AS ?x) } "
+            + "GROUP BY (EXISTS { <"
+            + TABLE_PII
+            + "> <"
+            + PROV
+            + "wasDerivedFrom>+ ?o } AS ?seen)";
+    final Set<String> seen = selectColumn("/om", groupByExistsPath, AST_ENG_NO_PII, "seen");
+    assertEquals(Set.of("false"), seen);
+
     final HttpResponse<String> duplicateHeader =
         client.send(
             HttpRequest.newBuilder(

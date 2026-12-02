@@ -75,6 +75,30 @@ class PolicyAstParserTest {
     assertThrows(
         PolicyAstParseException.class,
         () -> PolicyAstParser.parse("{\"op\":\"ATTR\",\"family\":\"tag\"}"));
+    // Strict RFC-8259 JSON: reject single quotes, unquoted keys, trailing commas, comments,
+    // duplicate keys, unknown fields, and trailing tokens
+    assertThrows(PolicyAstParseException.class, () -> PolicyAstParser.parse("{op:'TRUE'}"));
+    assertThrows(PolicyAstParseException.class, () -> PolicyAstParser.parse("{'op':'TRUE'}"));
+    assertThrows(
+        PolicyAstParseException.class,
+        () -> PolicyAstParser.parse("{\"op\":\"FALSE\",\"op\":\"TRUE\"}"));
+    assertThrows(
+        PolicyAstParseException.class,
+        () -> PolicyAstParser.parse("{\"op\":\"TRUE\",\"extra\":\"x\"}"));
+    assertThrows(
+        PolicyAstParseException.class,
+        () -> PolicyAstParser.parse("{\"op\":\"TRUE\",}"));
+    assertThrows(
+        PolicyAstParseException.class,
+        () -> PolicyAstParser.parse("{\"op\":\"TRUE\"} {\"op\":\"FALSE\"}"));
+    assertThrows(
+        PolicyAstParseException.class,
+        () -> PolicyAstParser.parse("/* comment */ {\"op\":\"TRUE\"}"));
+
+    // Valid JSON unicode escapes decode cleanly
+    assertEquals(
+        new PolicyAst.Attr("domainTree", "工程"),
+        PolicyAstParser.parse("{\"op\":\"ATTR\",\"family\":\"domainTree\",\"value\":\"\\u5de5\\u7a0b\"}"));
   }
 
   @Test
