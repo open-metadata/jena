@@ -57,7 +57,8 @@ class AuthIndexTest {
       final String userBot = BASE + "entity/user/55555555-5555-5555-5555-555555555555";
       final String teamEng = BASE + "entity/team/66666666-6666-6666-6666-666666666666";
       final String domainSub = BASE + "entity/domain/77777777-7777-7777-7777-777777777777";
-      final String svcSnowflake = BASE + "entity/databaseService/88888888-8888-8888-8888-888888888888";
+      final String svcSnowflake =
+          BASE + "entity/databaseService/88888888-8888-8888-8888-888888888888";
       final String tagPii = BASE + "entity/tag/99999999-9999-9999-9999-999999999999";
       final String tagGold = BASE + "entity/tag/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
       final String tagSvc = BASE + "entity/tag/bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
@@ -66,6 +67,21 @@ class AuthIndexTest {
       final String lifecycleA = BASE + "lifecycle/11111111-1111-1111-1111-111111111111";
       final String ontologyTable = OM + "Table";
 
+      final String constraint = BASE + "constraint/key";
+      final String member = constraint + "/member";
+      final String measurement = member + "/quality";
+      final String result = BASE + "result/test";
+      final String firstCell = tableA + "/list/labels/0";
+      final String lastCell = tableA + "/list/labels/1";
+      final String orphan = BASE + "entity/column/missing";
+      final String detail =
+          BASE
+              + "lineageDetails/"
+              + tableA.substring(tableA.lastIndexOf('/') + 1)
+              + "/"
+              + tableB.substring(tableB.lastIndexOf('/') + 1);
+      final String columnDetail = detail + "/columnLineage/0";
+      final String opaque = "[{\"id\":\"child\"}]";
       dataset.begin(ReadWrite.WRITE);
       try {
         final DatasetGraph dsg = dataset.asDatasetGraph();
@@ -94,9 +110,29 @@ class AuthIndexTest {
         // GlossaryTerm G: reviewed by userAdmin
         add(dsg, termG, OM + "hasReviewer", userAdmin);
 
+        final String glossary = BASE + "entity/glossary/company";
+        add(dsg, termG, org.apache.jena.vocabulary.SKOS.inScheme.getURI(), glossary);
+        add(dsg, termG, OM + "hasOwner", userAdmin);
+        add(dsg, glossary, OM + "hasOwner", teamEng);
+
         // Users: admin and bot flags
         addBool(dsg, userAdmin, OM + "isAdmin", true);
         addBool(dsg, userBot, OM + "isBot", true);
+
+        add(dsg, tableA, OM + "hasConstraint", constraint);
+        add(dsg, constraint, OM + "hasConstraintMember", member);
+        add(dsg, constraint, OM + "hasConstrainedColumn", colA);
+        add(dsg, member, "http://www.w3.org/ns/dqv#hasQualityMeasurement", measurement);
+        add(dsg, tableA, OM + "hasTestResult", result);
+        add(dsg, result, OM + "hasResultValue", result + "/value");
+        add(dsg, tableA, OM + "hasOpenIncident", result + "/incident");
+        add(dsg, tableA, OM + "labels", firstCell);
+        add(dsg, firstCell, org.apache.jena.vocabulary.RDF.rest.getURI(), lastCell);
+        add(dsg, lastCell, org.apache.jena.vocabulary.RDF.first.getURI(), tableB);
+        addLiteral(dsg, orphan, RDFS_LABEL, "unresolved");
+        add(dsg, tableB, OM + "hasLineageDetails", detail);
+        add(dsg, detail, OM + "hasColumnLineage", columnDetail);
+        addLiteral(dsg, tableB, OM + "children", opaque);
 
         // Non-entity ontology triple
         add(dsg, ontologyTable, RDFS_LABEL, OM + "DataAsset");
@@ -120,6 +156,15 @@ class AuthIndexTest {
                 .evaluate(new PolicyAst.Attr("owner", "66666666-6666-6666-6666-666666666666"))
                 .allowsUri(tableA));
         assertTrue(index.evaluate(new PolicyAst.Attr("ownerType", "team")).allowsUri(tableA));
+        assertTrue(
+            index
+                .evaluate(new PolicyAst.Attr("owner", "66666666-6666-6666-6666-666666666666"))
+                .allowsUri(termG));
+        assertTrue(
+            index
+                .evaluate(new PolicyAst.Attr("owner", "44444444-4444-4444-4444-444444444444"))
+                .allowsUri(termG));
+        assertFalse(index.evaluate(new PolicyAst.Attr("noOwner", "true")).allowsUri(termG));
         assertFalse(index.evaluate(new PolicyAst.Attr("noOwner", "true")).allowsUri(tableA));
         assertTrue(index.evaluate(new PolicyAst.Attr("noOwner", "true")).allowsUri(tableB));
 
@@ -180,6 +225,27 @@ class AuthIndexTest {
         assertFalse(decision.allowsUri(lifecycleA));
         assertTrue(decision.allowsUri(tableB));
         assertTrue(decision.allowsUri(ontologyTable));
+
+        final AuthIndex.AuthDecision tables = index.evaluate(new PolicyAst.Attr("type", "table"));
+        for (final String owned :
+            List.of(
+                constraint,
+                member,
+                measurement,
+                result,
+                result + "/value",
+                result + "/incident",
+                firstCell,
+                lastCell,
+                detail,
+                columnDetail)) {
+          assertFalse(decision.allowsUri(owned), owned);
+          assertTrue(tables.allowsUri(owned), owned);
+        }
+        assertFalse(tables.allowsUri(orphan));
+        assertFalse(
+            index.isNodeAllowed(
+                NodeFactory.createLiteralString(opaque), index.evaluateBitSet(denyPii)));
 
         // Differential parity: Quad filter and TDB2 NodeId tuple filter agree on every quad
         final Predicate<Tuple<NodeId>> nodeIdFilter = decision.nodeIdTupleFilter();

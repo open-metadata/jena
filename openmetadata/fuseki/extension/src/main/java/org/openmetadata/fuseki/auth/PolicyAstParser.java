@@ -41,6 +41,25 @@ public final class PolicyAstParser {
   private static final Set<String> NOT_FIELDS = Set.of(OP_FIELD, CHILD_FIELD);
   private static final Set<String> ATTR_FIELDS = Set.of(OP_FIELD, FAMILY_FIELD, VALUE_FIELD);
 
+  private static final Set<String> ATTRIBUTE_FAMILIES =
+      Set.of(
+          "type",
+          "owner",
+          "ownerType",
+          "noOwner",
+          "domain",
+          "domainTree",
+          "noDomain",
+          "tag",
+          "reviewer",
+          "cert",
+          "svcTag",
+          "svcType",
+          "svcName",
+          "svcEnv",
+          "isAdmin",
+          "isBot");
+
   private PolicyAstParser() {}
 
   public static PolicyAst parse(final String json) {
@@ -174,6 +193,9 @@ public final class PolicyAstParser {
         case "ATTR" -> {
           requireExactFields(fields, ATTR_FIELDS, op);
           final String family = requireNonBlankString(fields, FAMILY_FIELD);
+          if (!ATTRIBUTE_FAMILIES.contains(family)) {
+            throw new PolicyAstParseException("Unsupported Policy AST attribute family: " + family);
+          }
           final String value = requireString(fields, VALUE_FIELD);
           yield new PolicyAst.Attr(family, value);
         }

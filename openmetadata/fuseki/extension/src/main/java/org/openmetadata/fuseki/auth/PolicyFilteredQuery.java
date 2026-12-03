@@ -139,6 +139,9 @@ public final class PolicyFilteredQuery extends SPARQL_QueryDataset {
       // Disable federated HTTP SERVICE clauses when a Policy AST is enforced so a restricted
       // caller cannot call back into the local Fuseki endpoint without the Policy AST header.
       qExec.getContext().set(ARQ.httpServiceAllowed, false);
+      // Property functions can read their active graph outside the tuple filter.
+      qExec.getContext().set(ARQ.propertyFunctions, false);
+      qExec.getContext().set(ARQ.enablePropertyFunctions, false);
     }
     final AuthIndex.AuthDecision tdbDecision =
         (AuthIndex.AuthDecision) action.getRequest().getAttribute(ATTR_TDB_DECISION);
@@ -239,7 +242,8 @@ public final class PolicyFilteredQuery extends SPARQL_QueryDataset {
 
           @Override
           public void visit(final ElementNamedGraph el) {
-            inspectElement(el.getElement(), requiresWrapper);
+            // Graph existence and enumeration require at least one visible quad.
+            requiresWrapper.set(true);
           }
 
           @Override

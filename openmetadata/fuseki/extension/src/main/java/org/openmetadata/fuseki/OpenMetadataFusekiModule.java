@@ -18,6 +18,11 @@ import java.util.Set;
 import org.apache.jena.fuseki.main.FusekiServer;
 import org.apache.jena.fuseki.main.sys.FusekiAutoModule;
 import org.apache.jena.fuseki.server.Operation;
+import org.apache.jena.fuseki.server.OperationRegistry;
+import org.apache.jena.fuseki.servlets.ActionService;
+import org.apache.jena.fuseki.servlets.HttpAction;
+import org.apache.jena.fuseki.servlets.ServletOps;
+import org.apache.jena.http.HttpMethod;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.riot.WebContent;
 import org.openmetadata.fuseki.auth.AuthIndexRegistry;
@@ -45,10 +50,19 @@ public final class OpenMetadataFusekiModule implements FusekiAutoModule {
     final Map<String, String> environment = System.getenv();
     final StorageGuard guard = StorageGuard.forVolume(storageRoot(environment), environment);
     final AuthIndexRegistry authIndexes = new AuthIndexRegistry();
+    for (final Operation operation :
+        Set.of(Operation.GSP_R, Operation.GSP_Direct_R, Operation.GSP_Direct_RW)) {
+      final ActionService handler = OperationRegistry.get().findHandler(operation);
+      if (handler != null) {
+        builder.registerOperation(operation, guardGraphStore(handler));
+      }
+    }
     builder.registerOperation(
         Operation.GSP_RW,
-        new BoundedGraphStore(
-            guard::requireWritable, action -> authIndexes.invalidate(action.getDatasetName())));
+        guardGraphStore(
+            new BoundedGraphStore(
+                guard::requireWritable,
+                action -> authIndexes.invalidate(action.getDatasetName()))));
     // Fuseki routes a POST to the dataset URL by content type; registering the operation without
     // one would drop that route and answer SPARQL updates sent there with 415.
     builder.registerOperation(
@@ -60,6 +74,29 @@ public final class OpenMetadataFusekiModule implements FusekiAutoModule {
         WebContent.contentTypeSPARQLQuery,
         new PolicyFilteredQuery(authIndexes));
     builder.addServlet(StorageServlet.PATH_SPEC, new StorageServlet(guard));
+  }
+
+  private static ActionService guardGraphStore(final ActionService handler) {
+    return new ActionService() {
+      @Override
+      public void execAny(final HttpMethod method, final HttpAction action) {
+        executeLifecycle(action);
+      }
+
+      @Override
+      public void validate(final HttpAction action) {
+        if (action.getRequestHeader(PolicyFilteredQuery.POLICY_AST_HEADER) != null
+            && !"OPTIONS".equals(action.getRequestMethod())) {
+          ServletOps.errorBadRequest("Policy-bearing reads require the SPARQL query operation");
+        }
+        handler.validate(action);
+      }
+
+      @Override
+      public void execute(final HttpAction action) {
+        handler.execute(action);
+      }
+    };
   }
 
   /** The directory holding one TDB2 directory per dataset: $FUSEKI_BASE/databases by default. */

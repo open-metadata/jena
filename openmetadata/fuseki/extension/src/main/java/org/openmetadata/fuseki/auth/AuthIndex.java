@@ -32,6 +32,8 @@ import org.apache.jena.sparql.core.Quad;
 import org.apache.jena.tdb2.store.DatasetGraphTDB;
 import org.apache.jena.tdb2.store.NodeId;
 import org.apache.jena.tdb2.store.nodetable.NodeTable;
+import org.apache.jena.vocabulary.RDF;
+import org.apache.jena.vocabulary.SKOS;
 
 /**
  * Immutable in-memory inverted attribute bitset index built over a dataset snapshot. Evaluates
@@ -90,28 +92,35 @@ public final class AuthIndex {
           OM_NS + "hasProfile",
           OM_NS + "hasColumnProfile",
           OM_NS + "hasTableConstraint",
+          OM_NS + "hasConstraint",
+          OM_NS + "hasConstraintMember",
+          OM_NS + "hasConstrainedColumn",
+          "http://www.w3.org/ns/dqv#hasQualityMeasurement",
+          OM_NS + "hasTestResult",
+          OM_NS + "hasResultValue",
+          OM_NS + "hasOpenIncident",
           OM_NS + "hasLineageDetails",
           OM_NS + "hasColumnLineage");
 
   private final int entityCount;
-  private final Map<String, Integer> controlledUris;
-  private final Map<NodeId, Integer> controlledNodeIds;
+  private final Map<Node, Set<Integer>> controlledNodes;
+  private final Map<NodeId, Set<Integer>> controlledNodeIds;
   private final Map<String, Map<String, BitSet>> invertedIndex;
 
   private AuthIndex(
       final int entityCount,
-      final Map<String, Integer> controlledUris,
-      final Map<NodeId, Integer> controlledNodeIds,
+      final Map<Node, Set<Integer>> controlledNodes,
+      final Map<NodeId, Set<Integer>> controlledNodeIds,
       final Map<String, Map<String, BitSet>> invertedIndex) {
     this.entityCount = entityCount;
-    this.controlledUris = controlledUris;
+    this.controlledNodes = controlledNodes;
     this.controlledNodeIds = controlledNodeIds;
     this.invertedIndex = invertedIndex;
   }
 
   /** Builds a fresh snapshot from the dataset inside the caller's active read transaction. */
   public static AuthIndex build(final DatasetGraph dataset, final DatasetGraphTDB tdb) {
-    final Collector collector = new Collector();
+    final Collector collector = new Collector(tdb);
     final Iterator<Quad> quads = dataset.find();
     try {
       while (quads.hasNext()) {
@@ -120,7 +129,7 @@ public final class AuthIndex {
     } finally {
       Iter.close(quads);
     }
-    return collector.finish(tdb);
+    return collector.finish();
   }
 
   public int entityCount() {
@@ -159,29 +168,48 @@ public final class AuthIndex {
   }
 
   boolean isUriAllowed(final String uri, final BitSet allowed) {
-    final Integer entityId = controlledUris.get(uri);
-    final boolean permitted;
-    if (entityId != null) {
-      permitted = allowed.get(entityId);
-    } else {
-      permitted = EntityUriClassifier.parse(uri) == null;
-    }
-    return permitted;
+    return isNodeAllowed(NodeFactory.createURI(uri), allowed);
   }
 
   boolean isNodeAllowed(final Node node, final BitSet allowed) {
-    final boolean permitted;
-    if (node == null || !node.isURI()) {
-      permitted = true;
-    } else {
-      permitted = isUriAllowed(node.getURI(), allowed);
+    if (node == null) {
+      return true;
     }
-    return permitted;
+    if (isOpaqueJson(node)) {
+      return false;
+    }
+    final Set<Integer> owners = controlledNodes.get(node);
+    if (owners == null && node.isURI() && EntityUriClassifier.parse(node.getURI()) != null) {
+      return false;
+    }
+    return ownersAllowed(owners, allowed);
   }
 
   boolean isNodeIdAllowed(final NodeId nodeId, final BitSet allowed) {
-    final Integer entityId = controlledNodeIds.get(nodeId);
-    return entityId == null || allowed.get(entityId);
+    return ownersAllowed(controlledNodeIds.get(nodeId), allowed);
+  }
+
+  private static boolean isOpaqueJson(final Node node) {
+    if (!node.isLiteral()) {
+      return false;
+    }
+    // The writer also serializes nested references as plain xsd:string values.
+    final String text = node.getLiteralLexicalForm().stripLeading();
+    return text.startsWith("{")
+        || text.startsWith("[")
+        || RDF.dtRDFJSON.getURI().equals(node.getLiteralDatatypeURI());
+  }
+
+  private static boolean ownersAllowed(final Set<Integer> owners, final BitSet allowed) {
+    if (owners == null) {
+      return true;
+    }
+    for (final int owner : owners) {
+      if (owner < 0 || !allowed.get(owner)) {
+        return false;
+      }
+    }
+    return !owners.isEmpty();
   }
 
   private BitSet evaluateAnd(final List<PolicyAst> children) {
@@ -307,6 +335,9 @@ public final class AuthIndex {
     private final Map<String, Set<String>> resourceServiceTypes = new HashMap<>();
     private final Map<String, Set<String>> resourceEnvironments = new HashMap<>();
 
+    private final Map<String, Set<Integer>> termsByGlossary = new HashMap<>();
+    private final Map<String, Set<EntityUriClassifier.EntityIdentity>> glossaryOwners =
+        new HashMap<>();
     private final Map<Integer, Set<String>> entityDomainUris = new HashMap<>();
     private final Map<Integer, Set<String>> entityDomainLiterals = new HashMap<>();
     private final Map<Integer, Set<String>> entityTagUris = new HashMap<>();
@@ -316,13 +347,33 @@ public final class AuthIndex {
     private final Map<Integer, Set<String>> entityServiceUris = new HashMap<>();
 
     private final Map<String, Set<String>> childTagChildren = new HashMap<>();
-    private final Map<String, Set<String>> ownedChildren = new HashMap<>();
+    private static final int UNRESOLVED_OWNER = -1;
+    private final Map<Node, Set<Node>> ownedChildren = new HashMap<>();
+    private final Set<Node> restrictedNodes = new HashSet<>();
+    private final Set<Node> lineageNodes = new HashSet<>();
+
+    private final NodeTable nodeTable;
+    private final Map<NodeId, Set<Integer>> nodeIds = new HashMap<>();
+
+    Collector(final DatasetGraphTDB tdb) {
+      nodeTable = tdb == null ? null : tdb.getQuadTable().getNodeTupleTable().getNodeTable();
+    }
 
     void accept(final Quad quad) {
       final Node subject = quad.getSubject();
       final Node predicate = quad.getPredicate();
       final Node object = quad.getObject();
-      final Integer oEntityId = object.isURI() ? registerIfEntity(object.getURI()) : null;
+      registerResource(subject);
+      registerResource(object);
+      final Integer objectEntity = object.isURI() ? registerIfEntity(object.getURI()) : null;
+      if (RDF.rest.asNode().equals(predicate)
+          && (object.isBlank() || object.isURI() && object.getURI().contains("/list/"))) {
+        ownedChildren.computeIfAbsent(subject, ignored -> new HashSet<>()).add(object);
+      }
+      if (subject.isBlank()
+          && (RDF.first.asNode().equals(predicate) || RDF.rest.asNode().equals(predicate))) {
+        restrictedNodes.add(subject);
+      }
       if (subject.isURI() && predicate.isURI()) {
         final String sUri = subject.getURI();
         final String pUri = predicate.getURI();
@@ -334,13 +385,37 @@ public final class AuthIndex {
           if (CHILD_TAG_PROPAGATION_PREDICATES.contains(pUri)) {
             addToSetMap(childTagChildren, sUri, oUri);
           }
-          if (OWNED_SUBRESOURCE_PREDICATES.contains(pUri) && oEntityId == null) {
-            addToSetMap(ownedChildren, sUri, oUri);
+          if (OWNED_SUBRESOURCE_PREDICATES.contains(pUri) && objectEntity == null) {
+            restrictedNodes.add(object);
+            ownedChildren.computeIfAbsent(subject, ignored -> new HashSet<>()).add(object);
           }
         }
         if (sEntityId != null) {
-          collectEntityAttribute(sEntityId, pUri, object);
+          if (object.isBlank()) {
+            ownedChildren.computeIfAbsent(subject, ignored -> new HashSet<>()).add(object);
+          }
+          collectEntityAttribute(sUri, sEntityId, pUri, object);
         }
+      }
+    }
+
+    private void registerResource(final Node node) {
+      if (node.isURI()) {
+        final String uri = node.getURI();
+        if (uri.contains("/column/")) {
+          restrictedNodes.add(node);
+        }
+        if (uri.contains("/lineageDetails/")) {
+          lineageNodes.add(node);
+        }
+        final int list = uri.lastIndexOf("/list/");
+        if (list >= 0 && EntityUriClassifier.parse(uri.substring(0, list)) != null) {
+          final Node owner = NodeFactory.createURI(uri.substring(0, list));
+          ownedChildren.computeIfAbsent(owner, ignored -> new HashSet<>()).add(node);
+          restrictedNodes.add(node);
+        }
+      } else if (nodeTable != null && isOpaqueJson(node)) {
+        registerNodeId(node, Set.of());
       }
     }
 
@@ -362,17 +437,22 @@ public final class AuthIndex {
     }
 
     private void collectEntityAttribute(
-        final int entityId, final String pUri, final Node object) {
+        final String uri, final int entityId, final String pUri, final Node object) {
       if (OM_HAS_OWNER.equals(pUri) || PROV_WAS_ATTRIBUTED_TO.equals(pUri)) {
         if (object.isURI()) {
           final EntityUriClassifier.EntityIdentity owner =
               EntityUriClassifier.parse(object.getURI());
           if (owner != null) {
-            index("owner", owner.entityId(), entityId);
-            index("ownerType", owner.entityType(), entityId);
-            entitiesWithOwner.set(entityId);
+            indexOwner(owner, entityId);
+            if ("glossary".equals(EntityUriClassifier.parse(uri).entityType())) {
+              glossaryOwners.computeIfAbsent(uri, ignored -> new HashSet<>()).add(owner);
+            }
           }
         }
+      } else if ((SKOS.inScheme.getURI().equals(pUri) || (OM_NS + "glossary").equals(pUri))
+          && object.isURI()
+          && "glossaryTerm".equals(EntityUriClassifier.parse(uri).entityType())) {
+        termsByGlossary.computeIfAbsent(object.getURI(), ignored -> new HashSet<>()).add(entityId);
       } else if (OM_BELONGS_TO_DOMAIN.equals(pUri)) {
         if (object.isURI()) {
           addToSetMap(entityDomainUris, entityId, object.getURI());
@@ -423,10 +503,16 @@ public final class AuthIndex {
       }
     }
 
+    private void indexOwner(final EntityUriClassifier.EntityIdentity owner, final int entityId) {
+      index("owner", owner.entityId(), entityId);
+      index("ownerType", owner.entityType(), entityId);
+      entitiesWithOwner.set(entityId);
+    }
+
     private Integer registerIfEntity(final String uri) {
       final EntityUriClassifier.EntityIdentity identity = EntityUriClassifier.parse(uri);
       final Integer id;
-      if (identity == null) {
+      if (identity == null || "column".equals(identity.entityType())) {
         id = null;
       } else {
         id =
@@ -441,8 +527,15 @@ public final class AuthIndex {
       return id;
     }
 
-    AuthIndex finish(final DatasetGraphTDB tdb) {
+    AuthIndex finish() {
       final int totalEntities = entityIds.size();
+      // ResourceContext.getOwners includes both the term's own owners and its glossary's owners.
+      termsByGlossary.forEach(
+          (glossary, terms) -> {
+            for (final var owner : glossaryOwners.getOrDefault(glossary, Set.of())) {
+              terms.forEach(term -> indexOwner(owner, term));
+            }
+          });
       indexComplement("noOwner", entitiesWithOwner, totalEntities);
       indexComplement("noDomain", entitiesWithDomain, totalEntities);
       resolveDomains();
@@ -451,9 +544,12 @@ public final class AuthIndex {
       resolveCertifications();
       resolveServices();
 
-      final Map<String, Integer> controlledUris = buildControlledUriMap();
-      final Map<NodeId, Integer> controlledNodeIds = buildControlledNodeIdMap(tdb, controlledUris);
-      return new AuthIndex(totalEntities, controlledUris, controlledNodeIds, inverted);
+      final Map<Node, Set<Integer>> controlledNodes = buildControlledNodes();
+      if (nodeTable != null) {
+        controlledNodes.forEach(this::registerNodeId);
+      }
+      return new AuthIndex(
+          totalEntities, controlledNodes, nodeTable == null ? null : Map.copyOf(nodeIds), inverted);
     }
 
     private void indexComplement(
@@ -591,51 +687,73 @@ public final class AuthIndex {
       return resolved;
     }
 
-    private Map<String, Integer> buildControlledUriMap() {
-      final Map<String, Integer> controlled = new HashMap<>(entityIds);
-      entityIds.forEach(
-          (entityUri, entityId) -> {
-            final Set<String> directChildren = ownedChildren.get(entityUri);
-            if (directChildren != null && !directChildren.isEmpty()) {
-              final Deque<String> queue = new ArrayDeque<>();
-              for (final String child : directChildren) {
-                if (!controlled.containsKey(child)) {
-                  controlled.put(child, entityId);
-                  queue.addLast(child);
-                }
-              }
-              while (!queue.isEmpty()) {
-                final String current = queue.removeFirst();
-                for (final String next : ownedChildren.getOrDefault(current, Set.of())) {
-                  if (!controlled.containsKey(next)) {
-                    controlled.put(next, entityId);
-                    queue.addLast(next);
-                  }
-                }
-              }
-            }
-          });
+    private Map<Node, Set<Integer>> buildControlledNodes() {
+      final Map<Node, Set<Integer>> controlled = new HashMap<>();
+      if (!lineageNodes.isEmpty()) {
+        linkLineageEndpoints(controlled);
+      }
+      entityIds.forEach((uri, id) -> propagateOwner(controlled, NodeFactory.createURI(uri), id));
+      restrictedNodes.forEach(node -> controlled.putIfAbsent(node, Set.of()));
       return Map.copyOf(controlled);
     }
 
-    private static Map<NodeId, Integer> buildControlledNodeIdMap(
-        final DatasetGraphTDB tdb, final Map<String, Integer> controlledUris) {
-      final Map<NodeId, Integer> nodeIds;
-      if (tdb == null) {
-        nodeIds = null;
-      } else {
-        final NodeTable nodeTable = tdb.getQuadTable().getNodeTupleTable().getNodeTable();
-        final Map<NodeId, Integer> resolved = new HashMap<>(controlledUris.size() * 2);
-        controlledUris.forEach(
-            (uri, entityId) -> {
-              final NodeId nodeId = nodeTable.getNodeIdForNode(NodeFactory.createURI(uri));
-              if (nodeId != null && !NodeId.isDoesNotExist(nodeId)) {
-                resolved.put(nodeId, entityId);
+    private void linkLineageEndpoints(final Map<Node, Set<Integer>> controlled) {
+      final Map<String, Set<Node>> endpoints = new HashMap<>();
+      entityIds
+          .keySet()
+          .forEach(
+              uri -> {
+                final String key =
+                    uri.substring(0, uri.lastIndexOf("/entity/") + 1)
+                        + EntityUriClassifier.parse(uri).entityId();
+                endpoints
+                    .computeIfAbsent(key, ignored -> new HashSet<>())
+                    .add(NodeFactory.createURI(uri));
+              });
+      for (final Node detail : lineageNodes) {
+        final String uri = detail.getURI();
+        final int marker = uri.lastIndexOf("/lineageDetails/");
+        final String base = uri.substring(0, marker + 1);
+        final String[] ids = uri.substring(marker + "/lineageDetails/".length()).split("/", 3);
+        if (ids.length < 2
+            || !endpoints.containsKey(base + ids[0])
+            || !endpoints.containsKey(base + ids[1])) {
+          propagateOwner(controlled, detail, UNRESOLVED_OWNER);
+        } else {
+          for (int i = 0; i < 2; i++) {
+            for (final Node endpoint : endpoints.get(base + ids[i])) {
+              ownedChildren.computeIfAbsent(endpoint, ignored -> new HashSet<>()).add(detail);
               }
-            });
-        nodeIds = Map.copyOf(resolved);
+          }
+        }
       }
-      return nodeIds;
+    }
+
+    private void propagateOwner(
+        final Map<Node, Set<Integer>> controlled, final Node root, final int id) {
+      final Deque<Node> pending = new ArrayDeque<>();
+      final Set<Integer> single = Set.of(id);
+      pending.add(root);
+      while (!pending.isEmpty()) {
+        final Node node = pending.removeFirst();
+        final Set<Integer> owners = controlled.putIfAbsent(node, single);
+        if (owners != null) {
+          if (owners.contains(id)) {
+            continue;
+          }
+          final Set<Integer> shared = new HashSet<>(owners);
+          shared.add(id);
+          controlled.put(node, shared);
+        }
+        pending.addAll(ownedChildren.getOrDefault(node, Set.of()));
+      }
+    }
+
+    private void registerNodeId(final Node node, final Set<Integer> owners) {
+      final NodeId id = nodeTable.getNodeIdForNode(node);
+      if (id != null && !NodeId.isDoesNotExist(id)) {
+        nodeIds.put(id, owners);
+      }
     }
 
     private void index(final String family, final String value, final int entityId) {

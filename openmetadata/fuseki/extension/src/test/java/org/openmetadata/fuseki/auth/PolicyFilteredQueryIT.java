@@ -36,7 +36,6 @@ import org.apache.jena.atlas.json.JsonArray;
 import org.apache.jena.atlas.json.JsonObject;
 import org.apache.jena.fuseki.main.FusekiServer;
 import org.apache.jena.fuseki.main.sys.FusekiModules;
-import org.apache.jena.fuseki.server.Operation;
 import org.apache.jena.query.Dataset;
 import org.apache.jena.query.DatasetFactory;
 import org.apache.jena.riot.WebContent;
@@ -49,8 +48,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.openmetadata.fuseki.BoundedGraphStore;
-import org.openmetadata.fuseki.storage.GuardedUpdate;
-import org.openmetadata.fuseki.storage.StorageGuard;
+import org.openmetadata.fuseki.OpenMetadataFusekiModule;
 
 class PolicyFilteredQueryIT {
   private static final String BASE = "https://open-metadata.org/";
@@ -58,17 +56,21 @@ class PolicyFilteredQueryIT {
   private static final String PROV = "http://www.w3.org/ns/prov#";
   private static final String GRAPH = BASE + "graph/knowledge";
 
-  private static final String TABLE_PUBLIC = BASE + "entity/table/00000000-0000-0000-0000-000000000001";
-  private static final String TABLE_PII = BASE + "entity/table/00000000-0000-0000-0000-000000000002";
+  private static final String TABLE_PUBLIC =
+      BASE + "entity/table/00000000-0000-0000-0000-000000000001";
+  private static final String TABLE_PII =
+      BASE + "entity/table/00000000-0000-0000-0000-000000000002";
   private static final String TABLE_DOWNSTREAM =
       BASE + "entity/table/00000000-0000-0000-0000-000000000003";
-  private static final String TABLE_SALES = BASE + "entity/table/00000000-0000-0000-0000-000000000004";
-  private static final String DOMAIN_ENG = BASE + "entity/domain/00000000-0000-0000-0000-000000000010";
+  private static final String TABLE_SALES =
+      BASE + "entity/table/00000000-0000-0000-0000-000000000004";
+  private static final String DOMAIN_ENG =
+      BASE + "entity/domain/00000000-0000-0000-0000-000000000010";
   private static final String DOMAIN_SALES =
       BASE + "entity/domain/00000000-0000-0000-0000-000000000011";
   private static final String TAG_PII = BASE + "entity/tag/00000000-0000-0000-0000-000000000020";
-  private static final String COL_PII = BASE + "column/svc.db.schema.pii.ssn";
-  private static final String COL_PUBLIC = BASE + "column/svc.db.schema.public.id";
+  private static final String COL_PII = BASE + "entity/column/svc.db.schema.pii.ssn";
+  private static final String COL_PUBLIC = BASE + "entity/column/svc.db.schema.public.id";
 
   private static final String AST_ENG_NO_PII =
       "{\"op\":\"AND\",\"children\":["
@@ -92,24 +94,10 @@ class PolicyFilteredQueryIT {
     memDataset = DatasetFactory.wrap(DatasetGraphFactory.createTxnMem());
     memDataset.getContext().set(TDB2.symUnionDefaultGraph, true);
 
-    final StorageGuard guard = StorageGuard.forVolume(directory, java.util.Map.of("OPENMETADATA_STORAGE_MIN_FREE", "1"));
-    final AuthIndexRegistry registry = new AuthIndexRegistry();
     server =
         FusekiServer.create()
             .port(0)
-            .fusekiModules(FusekiModules.empty())
-            .registerOperation(
-                Operation.GSP_RW,
-                new BoundedGraphStore(
-                    guard::requireWritable, action -> registry.invalidate(action.getDatasetName())))
-            .registerOperation(
-                Operation.Update,
-                WebContent.contentTypeSPARQLUpdate,
-                new GuardedUpdate(guard, action -> registry.invalidate(action.getDatasetName())))
-            .registerOperation(
-                Operation.Query,
-                WebContent.contentTypeSPARQLQuery,
-                new PolicyFilteredQuery(registry))
+            .fusekiModules(FusekiModules.create(new OpenMetadataFusekiModule()))
             .add("/om", tdbDataset)
             .add("/mem", memDataset)
             .build()
@@ -142,6 +130,63 @@ class PolicyFilteredQueryIT {
   }
 
   @Test
+  void graphStoreRequiresScopedReadersToUseSparql() throws Exception {
+    for (final String method : List.of("GET", "HEAD")) {
+      for (final String endpoint : List.of("/om/get", "/om/data")) {
+        final var request =
+            HttpRequest.newBuilder(uri(endpoint + "?graph=" + encode(GRAPH)))
+                .method(method, HttpRequest.BodyPublishers.noBody());
+        assertEquals(
+            200, client.send(request.build(), HttpResponse.BodyHandlers.discarding()).statusCode());
+        request.header(PolicyFilteredQuery.POLICY_AST_HEADER, AST_SALES_ONLY);
+        assertEquals(
+            400, client.send(request.build(), HttpResponse.BodyHandlers.discarding()).statusCode());
+      }
+    }
+  }
+
+  @Test
+  void enumeratesOnlyGraphsWithVisibleDataAndDisablesScopedPropertyFunctions() throws Exception {
+    final String salesGraph = BASE + "graph/sales";
+    final String graphs = "SELECT ?g WHERE { GRAPH ?g {} }";
+    final String cell = TABLE_PUBLIC + "/list/labels/0";
+    final String length =
+        "SELECT ?n WHERE { <" + cell + "> <http://jena.apache.org/ARQ/list#length> ?n }";
+    for (final String store : List.of("/om", "/mem")) {
+      sparqlUpdate(
+          store,
+          """
+          PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+          INSERT DATA {
+            GRAPH <%s> { <%s> a <%sTable> }
+            <%s> rdf:first "public" ; rdf:rest rdf:nil .
+            GRAPH <%s> { <%s> rdf:first "public" ; rdf:rest rdf:nil }
+          }
+          """
+              .formatted(salesGraph, TABLE_SALES, OM, cell, GRAPH, cell));
+      assertEquals(Set.of(GRAPH, salesGraph), selectColumn(store, graphs, null, "g"));
+      assertEquals(Set.of(GRAPH), selectColumn(store, graphs, AST_ENG_NO_PII, "g"));
+      assertEquals(Set.of("1"), selectColumn(store, length, null, "n"), store);
+      assertTrue(selectColumn(store, length, AST_ENG_NO_PII, "n").isEmpty());
+    }
+  }
+
+  @Test
+  void orderingAndGroupingPreserveTheVisibleTablesWhenEachHasOneTypeTriple() throws Exception {
+    for (final String store : List.of("/om", "/mem")) {
+      for (final String modifier : List.of("", " ORDER BY ?t", " GROUP BY ?t ORDER BY ?t")) {
+        final var response =
+            rawQuery(
+                store, "SELECT ?t WHERE { ?t a <" + OM + "Table> }" + modifier, AST_ENG_NO_PII);
+        assertEquals(200, response.statusCode());
+        assertEquals(
+            2, JSON.parse(response.body()).getObj("results").get("bindings").getAsArray().size());
+        assertEquals(Set.of(TABLE_PUBLIC, TABLE_DOWNSTREAM), extractColumn(response.body(), "t"));
+      }
+    }
+  }
+
+  @Test
   void unfilteredWithoutHeaderAndRejectsMalformedPolicyAstFailClosed() throws Exception {
     final Set<String> unfiltered =
         selectColumn(
@@ -151,6 +196,12 @@ class PolicyFilteredQueryIT {
     final HttpResponse<String> badJson =
         rawQuery("/om", "SELECT ?t WHERE { ?t a <" + OM + "Table> }", "{not-json");
     assertEquals(400, badJson.statusCode());
+
+    final String unknownFamily =
+        """
+        {"op":"NOT","child":{"op":"ATTR","family":"Tag","value":"public"}}
+        """;
+    assertEquals(400, rawQuery("/om", "ASK {}", unknownFamily).statusCode());
 
     final HttpResponse<String> unknownOp =
         rawQuery("/om", "SELECT ?t WHERE { ?t a <" + OM + "Table> }", "{\"op\":\"BOGUS\"}");
@@ -245,7 +296,11 @@ class PolicyFilteredQueryIT {
     assertTrue(
         ask(
             "/om",
-            "ASK { <" + OM + "Table> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <" + OM + "DataAsset> }",
+            "ASK { <"
+                + OM
+                + "Table> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <"
+                + OM
+                + "DataAsset> }",
             AST_ENG_NO_PII));
 
     // CONSTRUCT omits denied entity triples
@@ -309,7 +364,8 @@ class PolicyFilteredQueryIT {
     // DESCRIBE on denied table returns empty graph; DESCRIBE on allowed table omits denied edges
     final HttpResponse<String> describeDenied =
         client.send(
-            HttpRequest.newBuilder(uri("/om/sparql?query=" + encode("DESCRIBE <" + TABLE_PII + ">")))
+            HttpRequest.newBuilder(
+                    uri("/om/sparql?query=" + encode("DESCRIBE <" + TABLE_PII + ">")))
                 .header("Accept", "application/n-triples")
                 .header(PolicyFilteredQuery.POLICY_AST_HEADER, AST_ENG_NO_PII)
                 .GET()
@@ -349,7 +405,15 @@ class PolicyFilteredQueryIT {
     // 2. Tag TABLE_PUBLIC with PII.Sensitive via SPARQL Update -> immediately hidden
     sparqlUpdate(
         "/om",
-        "INSERT DATA { GRAPH <" + GRAPH + "> { <" + TABLE_PUBLIC + "> <" + OM + "hasTag> <" + TAG_PII + "> } }");
+        "INSERT DATA { GRAPH <"
+            + GRAPH
+            + "> { <"
+            + TABLE_PUBLIC
+            + "> <"
+            + OM
+            + "hasTag> <"
+            + TAG_PII
+            + "> } }");
     assertEquals(
         Set.of(TABLE_DOWNSTREAM),
         selectColumn("/om", "SELECT ?t WHERE { ?t a <" + OM + "Table> }", AST_ENG_NO_PII, "t"));
@@ -381,7 +445,15 @@ class PolicyFilteredQueryIT {
         selectColumn("/mem", "SELECT ?t WHERE { ?t a <" + OM + "Table> }", AST_ENG_NO_PII, "t"));
     sparqlUpdate(
         "/mem",
-        "INSERT DATA { GRAPH <" + GRAPH + "> { <" + TABLE_PUBLIC + "> <" + OM + "hasTag> <" + TAG_PII + "> } }");
+        "INSERT DATA { GRAPH <"
+            + GRAPH
+            + "> { <"
+            + TABLE_PUBLIC
+            + "> <"
+            + OM
+            + "hasTag> <"
+            + TAG_PII
+            + "> } }");
     assertEquals(
         Set.of(TABLE_DOWNSTREAM),
         selectColumn("/mem", "SELECT ?t WHERE { ?t a <" + OM + "Table> }", AST_ENG_NO_PII, "t"));
@@ -398,7 +470,10 @@ class PolicyFilteredQueryIT {
                   assertEquals(
                       Set.of(TABLE_PUBLIC, TABLE_DOWNSTREAM),
                       selectColumn(
-                          "/om", "SELECT ?t WHERE { ?t a <" + OM + "Table> }", AST_ENG_NO_PII, "t"));
+                          "/om",
+                          "SELECT ?t WHERE { ?t a <" + OM + "Table> }",
+                          AST_ENG_NO_PII,
+                          "t"));
                 }
                 return null;
               },
@@ -407,7 +482,10 @@ class PolicyFilteredQueryIT {
                   assertEquals(
                       Set.of(TABLE_SALES),
                       selectColumn(
-                          "/om", "SELECT ?t WHERE { ?t a <" + OM + "Table> }", AST_SALES_ONLY, "t"));
+                          "/om",
+                          "SELECT ?t WHERE { ?t a <" + OM + "Table> }",
+                          AST_SALES_ONLY,
+                          "t"));
                 }
                 return null;
               });
