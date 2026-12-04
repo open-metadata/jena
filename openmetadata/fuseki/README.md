@@ -69,6 +69,30 @@ It also advertises the dataset's guarantees on `OPTIONS /<dataset>/data` (`X-Ope
 which OpenMetadata reads before indexing. OpenMetadata works without the extension and logs which
 guarantees are missing.
 
+It also adds per-request Policy AST query filtering (`PolicyFilteredQuery` + in-memory `AuthIndex`):
+when a SPARQL query carries the `X-OpenMetadata-Policy-Ast` header (canonical JSON AST from
+OpenMetadata's `FusekiPolicyAstRenderer`), the extension evaluates it against inverted attribute
+bitsets synchronized with TDB2 MVCC transactions and enforces visibility at TDB2 `NodeId` scan level
+(falling back to a `DatasetGraphWrapperView` for property paths, `DESCRIBE`, `FROM`/`FROM NAMED`,
+and non-TDB2 datasets). Queries without the header execute unchanged. Support is advertised as
+`X-OpenMetadata-Policy-Ast: 1` on `OPTIONS /<dataset>/data`.
+
+Expose Fuseki only to the trusted OpenMetadata server and administrators. The header carries
+the server's authorization decision. A caller with direct access can omit it or supply its own.
+Use the SPARQL query endpoint for scoped reads. Graph Store operations reject policy headers,
+apart from capability discovery with `OPTIONS`. With a policy header, ARQ property functions and
+federated HTTP queries are disabled. The plugin accepts at most 128 KiB of policy JSON.
+
+With a restrictive policy, columns and list cells inherit their owner's visibility. Lineage details
+require both endpoints to be visible. Paths stop at a hidden intermediate asset, even if the far
+endpoint is visible through a separate query. JSON object and array literals can embed references
+to other entities, so scoped results omit them when visibility is restricted.
+
+The index reads the current RDF snapshot. The OpenMetadata writer must project nested tags, service
+environment and effective owners and domains, and refresh affected descendants after a parent
+changes. An absent or stale fact in that projection can change authorization results. A full RDF
+reindex is required when upgrading from a writer without the authorization projection.
+
 When `OPENMETADATA_EXTENSION_ENABLED` is not `true`, the server runs with exactly the stock launch
 command: the extension's classes are never loaded.
 

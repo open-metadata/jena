@@ -12,20 +12,28 @@
  */
 package org.openmetadata.fuseki.storage;
 
+import java.util.function.Consumer;
 import org.apache.jena.fuseki.servlets.HttpAction;
 import org.apache.jena.fuseki.servlets.SPARQL_Update;
 
 /** SPARQL Update that {@link StorageGuard} refuses before it reaches TDB2 on a low volume. */
 public final class GuardedUpdate extends SPARQL_Update {
   private final StorageGuard guard;
+  private final Consumer<HttpAction> afterWrite;
 
   public GuardedUpdate(final StorageGuard guard) {
+    this(guard, action -> {});
+  }
+
+  public GuardedUpdate(final StorageGuard guard, final Consumer<HttpAction> afterWrite) {
     this.guard = guard;
+    this.afterWrite = afterWrite;
   }
 
   @Override
   public void execute(final HttpAction action) {
     guard.requireWritable(action);
     super.execute(action);
+    afterWrite.accept(action);
   }
 }

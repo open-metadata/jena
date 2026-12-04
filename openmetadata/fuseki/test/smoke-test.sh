@@ -240,6 +240,7 @@ check "query deadline reflects FUSEKI_QUERY_TIMEOUT_MS" header_equals openmetada
 check "update deadline reflects FUSEKI_UPDATE_TIMEOUT_MS" header_equals openmetadata X-OpenMetadata-Update-Timeout-Ms 46000
 check "write deadline reflects OPENMETADATA_WRITE_TIMEOUT_MS" header_equals openmetadata X-OpenMetadata-Write-Timeout-Ms 40000
 check "upload limit reflects OPENMETADATA_MAX_UPLOAD_BYTES" header_equals openmetadata X-OpenMetadata-Max-Upload-Bytes 1048576
+check "policy AST capability header advertised" header_equals openmetadata X-OpenMetadata-Policy-Ast 1
 check "union is in effect for queries" union_is openmetadata_a true
 check "an upload under the limit is accepted" [ "$(upload_status openmetadata 1024)" = "201" ]
 check "an upload over the limit is rejected with 413" [ "$(upload_status openmetadata 2097152)" = "413" ]

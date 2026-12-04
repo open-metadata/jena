@@ -37,6 +37,7 @@ import org.apache.jena.riot.system.StreamRDFWrapper;
 import org.apache.jena.sparql.core.DatasetGraph;
 import org.apache.jena.sparql.core.Quad;
 import org.apache.jena.tdb2.TDB2;
+import org.openmetadata.fuseki.auth.PolicyFilteredQuery;
 
 /** Receives bounded uploads before acquiring the writer, then rolls back expired mutations. */
 public final class BoundedGraphStore extends GSP_RW {
@@ -45,6 +46,7 @@ public final class BoundedGraphStore extends GSP_RW {
   public static final String UNION_HEADER = "X-OpenMetadata-Union-Default-Graph";
   public static final String QUERY_TIMEOUT_HEADER = "X-OpenMetadata-Query-Timeout-Ms";
   public static final String UPDATE_TIMEOUT_HEADER = "X-OpenMetadata-Update-Timeout-Ms";
+  public static final String POLICY_AST_HEADER = PolicyFilteredQuery.POLICY_AST_CAPABILITY_HEADER;
   private static final long DEFAULT_TIMEOUT_MS = 50_000;
 
   /** The largest Graph Store upload accepted unless OPENMETADATA_MAX_UPLOAD_BYTES says otherwise. */
@@ -54,14 +56,25 @@ public final class BoundedGraphStore extends GSP_RW {
   private final long maxBytes;
   private final LongSupplier nanoTime;
   private final Consumer<HttpAction> beforeWrite;
+  private final Consumer<HttpAction> afterWrite;
 
   /** {@code beforeWrite} may refuse a write by failing the action, before anything is staged. */
   public BoundedGraphStore(final Consumer<HttpAction> beforeWrite) {
+    this(beforeWrite, action -> {});
+  }
+
+  /**
+   * {@code beforeWrite} may refuse a write before staging; {@code afterWrite} runs after a write
+   * commits (for example, to invalidate cached per-dataset authorization snapshots).
+   */
+  public BoundedGraphStore(
+      final Consumer<HttpAction> beforeWrite, final Consumer<HttpAction> afterWrite) {
     this(
         Long.getLong("openmetadata.fuseki.writeTimeoutMs", DEFAULT_TIMEOUT_MS),
         Long.getLong("openmetadata.fuseki.maxUploadBytes", DEFAULT_MAX_BYTES),
         System::nanoTime,
-        beforeWrite);
+        beforeWrite,
+        afterWrite);
   }
 
   BoundedGraphStore(final long timeoutMillis, final long maxBytes) {
@@ -69,7 +82,7 @@ public final class BoundedGraphStore extends GSP_RW {
   }
 
   BoundedGraphStore(final long timeoutMillis, final long maxBytes, final LongSupplier nanoTime) {
-    this(timeoutMillis, maxBytes, nanoTime, action -> {});
+    this(timeoutMillis, maxBytes, nanoTime, action -> {}, action -> {});
   }
 
   BoundedGraphStore(
@@ -77,6 +90,15 @@ public final class BoundedGraphStore extends GSP_RW {
       final long maxBytes,
       final LongSupplier nanoTime,
       final Consumer<HttpAction> beforeWrite) {
+    this(timeoutMillis, maxBytes, nanoTime, beforeWrite, action -> {});
+  }
+
+  BoundedGraphStore(
+      final long timeoutMillis,
+      final long maxBytes,
+      final LongSupplier nanoTime,
+      final Consumer<HttpAction> beforeWrite,
+      final Consumer<HttpAction> afterWrite) {
     if (timeoutMillis <= 0 || maxBytes <= 0) {
       throw new IllegalArgumentException("Graph Store timeout and upload limit must be positive");
     }
@@ -84,6 +106,7 @@ public final class BoundedGraphStore extends GSP_RW {
     this.maxBytes = maxBytes;
     this.nanoTime = nanoTime;
     this.beforeWrite = beforeWrite;
+    this.afterWrite = afterWrite;
   }
 
   @Override
@@ -96,6 +119,7 @@ public final class BoundedGraphStore extends GSP_RW {
         QUERY_TIMEOUT_HEADER, action.getContext().getAsString(ARQ.queryTimeout, "0"));
     action.setResponseHeader(
         UPDATE_TIMEOUT_HEADER, action.getContext().getAsString(ARQ.updateTimeout, "0"));
+    action.setResponseHeader(POLICY_AST_HEADER, PolicyFilteredQuery.POLICY_AST_PROTOCOL_VERSION);
     super.doOptions(action);
   }
 
@@ -113,6 +137,7 @@ public final class BoundedGraphStore extends GSP_RW {
   protected void doDelete(final HttpAction action) {
     beforeWrite.accept(action);
     super.doDelete(action);
+    afterWrite.accept(action);
   }
 
   private void upload(final HttpAction action, final boolean overwrite, final boolean quads) {
@@ -185,6 +210,7 @@ public final class BoundedGraphStore extends GSP_RW {
       parse(action, request, sink);
       request.deadline().check();
       action.commit();
+      afterWrite.accept(action);
       return new UploadResult(sink.countTriples(), sink.countQuads(), target.existed());
     } catch (RuntimeException exception) {
       action.abortSilent();
