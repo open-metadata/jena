@@ -282,7 +282,10 @@ public final class PolicyAstParser {
       }
       int code = 0;
       for (int i = 0; i < 4; i++) {
-        final int digit = Character.digit(input.charAt(pos++), 16);
+        final char hex = input.charAt(pos++);
+        // JSON allows only ASCII hex digits; Character.digit also accepts fullwidth and other
+        // Unicode digits.
+        final int digit = hex < 0x80 ? Character.digit(hex, 16) : -1;
         if (digit < 0) {
           throw new PolicyAstParseException("Invalid hex digit in \\uXXXX escape");
         }

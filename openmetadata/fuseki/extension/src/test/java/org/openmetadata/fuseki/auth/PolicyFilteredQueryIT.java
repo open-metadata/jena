@@ -396,6 +396,14 @@ class PolicyFilteredQueryIT {
   }
 
   @Test
+  void aTruePolicySeesEveryTable() throws Exception {
+    final String tables = "SELECT ?t WHERE { ?t a <" + OM + "Table> }";
+    assertEquals(
+        selectColumn("/om", tables, null, "t"),
+        selectColumn("/om", tables, "{\"op\":\"TRUE\"}", "t"));
+  }
+
+  @Test
   void reflectsLiveSparqlUpdateAndGraphStoreWritesAndSurvivesTdb2Compaction() throws Exception {
     // 1. Prime cache
     assertEquals(

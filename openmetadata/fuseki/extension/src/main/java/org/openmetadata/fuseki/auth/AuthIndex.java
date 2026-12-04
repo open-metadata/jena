@@ -102,6 +102,9 @@ public final class AuthIndex {
           OM_NS + "hasLineageDetails",
           OM_NS + "hasColumnLineage");
 
+  /** Checks the deadline once every 4096 quads, which costs nothing measurable per quad. */
+  private static final long DEADLINE_CHECK_INTERVAL = 4095;
+
   private final int entityCount;
   private final Map<Node, Set<Integer>> controlledNodes;
   private final Map<NodeId, Set<Integer>> controlledNodeIds;
@@ -120,12 +123,23 @@ public final class AuthIndex {
 
   /** Builds a fresh snapshot from the dataset inside the caller's active read transaction. */
   public static AuthIndex build(final DatasetGraph dataset, final DatasetGraphTDB tdb) {
+    return build(dataset, tdb, QueryDeadline.NONE);
+  }
+
+  /** As {@link #build(DatasetGraph, DatasetGraphTDB)}, abandoning the scan at {@code deadline}. */
+  static AuthIndex build(
+      final DatasetGraph dataset, final DatasetGraphTDB tdb, final QueryDeadline deadline) {
     final Collector collector = new Collector(tdb);
     final Iterator<Quad> quads = dataset.find();
     try {
+      long scanned = 0;
       while (quads.hasNext()) {
+        if ((++scanned & DEADLINE_CHECK_INTERVAL) == 0) {
+          deadline.check();
+        }
         collector.accept(quads.next());
       }
+      deadline.check();
     } finally {
       Iter.close(quads);
     }
@@ -374,27 +388,38 @@ public final class AuthIndex {
           && (RDF.first.asNode().equals(predicate) || RDF.rest.asNode().equals(predicate))) {
         restrictedNodes.add(subject);
       }
+      collectOwnershipEdge(subject, predicate, object, objectEntity);
       if (subject.isURI() && predicate.isURI()) {
         final String sUri = subject.getURI();
         final String pUri = predicate.getURI();
         final Integer sEntityId = registerIfEntity(sUri);
 
         collectResourceMetadata(sUri, pUri, object);
-        if (object.isURI()) {
-          final String oUri = object.getURI();
-          if (CHILD_TAG_PROPAGATION_PREDICATES.contains(pUri)) {
-            addToSetMap(childTagChildren, sUri, oUri);
-          }
-          if (OWNED_SUBRESOURCE_PREDICATES.contains(pUri) && objectEntity == null) {
-            restrictedNodes.add(object);
-            ownedChildren.computeIfAbsent(subject, ignored -> new HashSet<>()).add(object);
-          }
+        if (object.isURI() && CHILD_TAG_PROPAGATION_PREDICATES.contains(pUri)) {
+          addToSetMap(childTagChildren, sUri, object.getURI());
         }
         if (sEntityId != null) {
-          if (object.isBlank()) {
-            ownedChildren.computeIfAbsent(subject, ignored -> new HashSet<>()).add(object);
-          }
           collectEntityAttribute(sUri, sEntityId, pUri, object);
+        }
+      }
+    }
+
+    /**
+     * Records that {@code object} belongs to {@code subject}, for URI and blank subjects alike, so
+     * ownership reaches resources nested at any depth (for example a column profile's blank node
+     * under a table profile's blank node). A blank node is private to whoever links to it; a
+     * non-entity URI belongs to its subject through a recognized sub-resource predicate.
+     */
+    private void collectOwnershipEdge(
+        final Node subject, final Node predicate, final Node object, final Integer objectEntity) {
+      if ((subject.isURI() || subject.isBlank()) && predicate.isURI()) {
+        if (object.isBlank()) {
+          ownedChildren.computeIfAbsent(subject, ignored -> new HashSet<>()).add(object);
+        } else if (object.isURI()
+            && objectEntity == null
+            && OWNED_SUBRESOURCE_PREDICATES.contains(predicate.getURI())) {
+          restrictedNodes.add(object);
+          ownedChildren.computeIfAbsent(subject, ignored -> new HashSet<>()).add(object);
         }
       }
     }

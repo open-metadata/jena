@@ -102,6 +102,18 @@ class PolicyAstParserTest {
   }
 
   @Test
+  void acceptsOnlyAsciiHexDigitsInUnicodeEscapes() {
+    assertEquals(PolicyAst.TRUE, PolicyAstParser.parse("{\"op\":\"\\u0054RUE\"}"));
+    // Fullwidth digits (U+FF10..) are digits to Character.digit but not JSON hex digits.
+    assertThrows(
+        PolicyAstParseException.class,
+        () -> PolicyAstParser.parse("{\"op\":\"\\u\uFF10\uFF10\uFF15\uFF14RUE\"}"));
+    assertThrows(
+        PolicyAstParseException.class,
+        () -> PolicyAstParser.parse("{\"op\":\"\\u\u0660\u0660\u0665\u0664RUE\"}"));
+  }
+
+  @Test
   void rejectsExcessiveDepthNodeCountAndHeaderSize() {
     final StringBuilder deep = new StringBuilder();
     for (int i = 0; i < PolicyAstParser.MAX_DEPTH + 2; i++) {

@@ -15,9 +15,11 @@ package org.openmetadata.fuseki.auth;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import org.apache.jena.dboe.transaction.txn.Transaction;
+import org.apache.jena.query.QueryCancelledException;
 import org.apache.jena.sparql.core.DatasetGraph;
 import org.apache.jena.tdb2.store.DatasetGraphTDB;
 import org.apache.jena.tdb2.sys.TDBInternal;
@@ -55,10 +57,16 @@ public final class AuthIndexRegistry {
    * never leave a stale cached index.
    */
   public AuthIndex getOrBuild(final String datasetName, final DatasetGraph dataset) {
+    return getOrBuild(datasetName, dataset, QueryDeadline.NONE);
+  }
+
+  /** As {@link #getOrBuild(String, DatasetGraph)}, giving up at {@code deadline}. */
+  AuthIndex getOrBuild(
+      final String datasetName, final DatasetGraph dataset, final QueryDeadline deadline) {
     final DatasetGraphTDB tdb = TDBInternal.getDatasetGraphTDB(dataset);
     final AuthIndex resolved;
     if (tdb == null) {
-      resolved = AuthIndex.build(dataset, null);
+      resolved = AuthIndex.build(dataset, null, deadline);
     } else {
       final DatasetEntry entry = entryFor(normalizeName(datasetName));
       final long tdbDataVersion = readTdbDataVersion(tdb);
@@ -67,7 +75,7 @@ public final class AuthIndexRegistry {
       if (matches(existing, tdb, tdbDataVersion, writeGen)) {
         resolved = existing.index();
       } else {
-        resolved = rebuildOrLoad(entry, dataset, tdb, tdbDataVersion, writeGen);
+        resolved = rebuildOrLoad(entry, dataset, tdb, tdbDataVersion, writeGen, deadline);
       }
     }
     return resolved;
@@ -78,8 +86,9 @@ public final class AuthIndexRegistry {
       final DatasetGraph dataset,
       final DatasetGraphTDB tdb,
       final long tdbDataVersion,
-      final long writeGenBeforeBuild) {
-    entry.rebuildLock.lock();
+      final long writeGenBeforeBuild,
+      final QueryDeadline deadline) {
+    lockBefore(entry.rebuildLock, deadline);
     try {
       final Snapshot existing = entry.snapshot;
       final long currentWriteGen = entry.writeGeneration.get();
@@ -87,7 +96,7 @@ public final class AuthIndexRegistry {
       if (matches(existing, tdb, tdbDataVersion, currentWriteGen)) {
         result = existing.index();
       } else {
-        result = AuthIndex.build(dataset, tdb);
+        result = AuthIndex.build(dataset, tdb, deadline);
         final long writeGenAfterBuild = entry.writeGeneration.get();
         final DatasetGraphTDB currentTdb = TDBInternal.getDatasetGraphTDB(dataset);
         if (shouldCache(
@@ -98,6 +107,18 @@ public final class AuthIndexRegistry {
       return result;
     } finally {
       entry.rebuildLock.unlock();
+    }
+  }
+
+  /** Another reader may be rebuilding; waiting for it must not outlast the query's deadline. */
+  static void lockBefore(final ReentrantLock lock, final QueryDeadline deadline) {
+    try {
+      if (!lock.tryLock(Math.max(0, deadline.remainingNanos()), TimeUnit.NANOSECONDS)) {
+        throw new QueryCancelledException();
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new QueryCancelledException();
     }
   }
 

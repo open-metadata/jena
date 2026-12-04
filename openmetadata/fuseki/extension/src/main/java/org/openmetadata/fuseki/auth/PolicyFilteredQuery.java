@@ -33,8 +33,11 @@ import org.apache.jena.sparql.expr.ExprFunction;
 import org.apache.jena.sparql.expr.ExprFunctionOp;
 import org.apache.jena.sparql.expr.ExprList;
 import org.apache.jena.sparql.syntax.Element;
+import org.apache.jena.sparql.syntax.ElementAntiJoin;
 import org.apache.jena.sparql.syntax.ElementAssign;
 import org.apache.jena.sparql.syntax.ElementBind;
+import org.apache.jena.sparql.syntax.ElementData;
+import org.apache.jena.sparql.syntax.ElementDataset;
 import org.apache.jena.sparql.syntax.ElementExists;
 import org.apache.jena.sparql.syntax.ElementFilter;
 import org.apache.jena.sparql.syntax.ElementGroup;
@@ -44,10 +47,13 @@ import org.apache.jena.sparql.syntax.ElementNamedGraph;
 import org.apache.jena.sparql.syntax.ElementNotExists;
 import org.apache.jena.sparql.syntax.ElementOptional;
 import org.apache.jena.sparql.syntax.ElementPathBlock;
+import org.apache.jena.sparql.syntax.ElementSemiJoin;
 import org.apache.jena.sparql.syntax.ElementService;
 import org.apache.jena.sparql.syntax.ElementSubQuery;
+import org.apache.jena.sparql.syntax.ElementTriplesBlock;
+import org.apache.jena.sparql.syntax.ElementUnfold;
 import org.apache.jena.sparql.syntax.ElementUnion;
-import org.apache.jena.sparql.syntax.ElementVisitorBase;
+import org.apache.jena.sparql.syntax.ElementVisitor;
 import org.apache.jena.sparql.util.Context;
 import org.apache.jena.tdb2.TDB2;
 import org.apache.jena.tdb2.solver.QC2;
@@ -106,13 +112,20 @@ public final class PolicyFilteredQuery extends SPARQL_QueryDataset {
     final Pair<DatasetGraph, Query> base = super.decideDataset(action, query, queryStringLog);
     final PolicyAst policyAst = (PolicyAst) action.getRequest().getAttribute(ATTR_POLICY_AST);
     final Pair<DatasetGraph, Query> result;
-    if (policyAst == null) {
+    if (policyAst == null || policyAst instanceof PolicyAst.True) {
+      // TRUE allows everything, so it needs no index; createQueryExec still applies the header's
+      // SERVICE and property-function restrictions.
       result = base;
     } else {
       final DatasetGraph baseDataset = action.getActiveDSG();
       final DatasetGraph targetDataset = base.getLeft();
       final Query resolvedQuery = base.getRight() != null ? base.getRight() : query;
-      final AuthIndex authIndex = registry.getOrBuild(action.getDatasetName(), baseDataset);
+      final AuthIndex authIndex =
+          registry.getOrBuild(
+              action.getDatasetName(),
+              baseDataset,
+              QueryDeadline.forRequest(
+                  action.getRequestParameter("timeout"), action.getContext()));
       final AuthIndex.AuthDecision decision = authIndex.evaluate(policyAst);
       if (decision.isAllowAll()) {
         result = base;
@@ -201,91 +214,133 @@ public final class PolicyFilteredQuery extends SPARQL_QueryDataset {
   }
 
   private static void inspectElement(final Element element, final AtomicBoolean requiresWrapper) {
-    if (element == null || requiresWrapper.get()) {
-      return;
+    if (element != null && !requiresWrapper.get()) {
+      element.visit(new SafetyVisitor(requiresWrapper));
     }
-    element.visit(
-        new ElementVisitorBase() {
-          @Override
-          public void visit(final ElementPathBlock el) {
-            final Iterator<TriplePath> iterator = el.patternElts();
-            while (iterator.hasNext() && !requiresWrapper.get()) {
-              if (!iterator.next().isTriple()) {
-                requiresWrapper.set(true);
-              }
-            }
-          }
+  }
 
-          @Override
-          public void visit(final ElementGroup el) {
-            for (final Element child : el.getElements()) {
-              inspectElement(child, requiresWrapper);
-            }
-          }
+  /**
+   * Decides whether a pattern may run on the native TDB2 tuple filter. It implements {@link
+   * ElementVisitor} rather than extending its no-op base, so an element type a later Jena adds
+   * fails compilation here instead of silently reaching the unfiltered native graph.
+   */
+  static final class SafetyVisitor implements ElementVisitor {
+    private final AtomicBoolean requiresWrapper;
 
-          @Override
-          public void visit(final ElementUnion el) {
-            for (final Element child : el.getElements()) {
-              inspectElement(child, requiresWrapper);
-            }
-          }
+    SafetyVisitor(final AtomicBoolean requiresWrapper) {
+      this.requiresWrapper = requiresWrapper;
+    }
 
-          @Override
-          public void visit(final ElementOptional el) {
-            inspectElement(el.getOptionalElement(), requiresWrapper);
-          }
+    @Override
+    public void visit(final ElementTriplesBlock el) {
+      // Plain triples are matched through the tuple filter.
+    }
 
-          @Override
-          public void visit(final ElementMinus el) {
-            inspectElement(el.getMinusElement(), requiresWrapper);
-          }
+    @Override
+    public void visit(final ElementPathBlock el) {
+      final Iterator<TriplePath> iterator = el.patternElts();
+      while (iterator.hasNext() && !requiresWrapper.get()) {
+        if (!iterator.next().isTriple()) {
+          requiresWrapper.set(true);
+        }
+      }
+    }
 
-          @Override
-          public void visit(final ElementNamedGraph el) {
-            // Graph existence and enumeration require at least one visible quad.
-            requiresWrapper.set(true);
-          }
+    @Override
+    public void visit(final ElementFilter el) {
+      inspectExpr(el.getExpr(), requiresWrapper);
+    }
 
-          @Override
-          public void visit(final ElementLateral el) {
-            inspectElement(el.getLateralElement(), requiresWrapper);
-          }
+    @Override
+    public void visit(final ElementAssign el) {
+      inspectExpr(el.getExpr(), requiresWrapper);
+    }
 
-          @Override
-          public void visit(final ElementSubQuery el) {
-            inspectQuery(el.getQuery(), requiresWrapper);
-          }
+    @Override
+    public void visit(final ElementBind el) {
+      inspectExpr(el.getExpr(), requiresWrapper);
+    }
 
-          @Override
-          public void visit(final ElementService el) {
-            requiresWrapper.set(true);
-          }
+    @Override
+    public void visit(final ElementUnfold el) {
+      inspectExpr(el.getExpr(), requiresWrapper);
+    }
 
-          @Override
-          public void visit(final ElementFilter el) {
-            inspectExpr(el.getExpr(), requiresWrapper);
-          }
+    @Override
+    public void visit(final ElementData el) {
+      // Inline VALUES read no data.
+    }
 
-          @Override
-          public void visit(final ElementBind el) {
-            inspectExpr(el.getExpr(), requiresWrapper);
-          }
+    @Override
+    public void visit(final ElementUnion el) {
+      for (final Element child : el.getElements()) {
+        inspectElement(child, requiresWrapper);
+      }
+    }
 
-          @Override
-          public void visit(final ElementAssign el) {
-            inspectExpr(el.getExpr(), requiresWrapper);
-          }
+    @Override
+    public void visit(final ElementOptional el) {
+      inspectElement(el.getOptionalElement(), requiresWrapper);
+    }
 
-          @Override
-          public void visit(final ElementExists el) {
-            inspectElement(el.getElement(), requiresWrapper);
-          }
+    @Override
+    public void visit(final ElementLateral el) {
+      inspectElement(el.getLateralElement(), requiresWrapper);
+    }
 
-          @Override
-          public void visit(final ElementNotExists el) {
-            inspectElement(el.getElement(), requiresWrapper);
-          }
-        });
+    @Override
+    public void visit(final ElementSemiJoin el) {
+      inspectElement(el.getSubElement(), requiresWrapper);
+    }
+
+    @Override
+    public void visit(final ElementAntiJoin el) {
+      inspectElement(el.getSubElement(), requiresWrapper);
+    }
+
+    @Override
+    public void visit(final ElementGroup el) {
+      for (final Element child : el.getElements()) {
+        inspectElement(child, requiresWrapper);
+      }
+    }
+
+    @Override
+    public void visit(final ElementDataset el) {
+      // A dataset description inside the pattern changes which graphs are read.
+      requiresWrapper.set(true);
+    }
+
+    @Override
+    public void visit(final ElementNamedGraph el) {
+      // Graph existence and enumeration require at least one visible quad.
+      requiresWrapper.set(true);
+    }
+
+    @Override
+    public void visit(final ElementExists el) {
+      inspectElement(el.getElement(), requiresWrapper);
+    }
+
+    @Override
+    public void visit(final ElementNotExists el) {
+      inspectElement(el.getElement(), requiresWrapper);
+    }
+
+    @Override
+    public void visit(final ElementMinus el) {
+      inspectElement(el.getMinusElement(), requiresWrapper);
+    }
+
+    @Override
+    public void visit(final ElementService el) {
+      requiresWrapper.set(true);
+    }
+
+    @Override
+    public void visit(final ElementSubQuery el) {
+      inspectQuery(el.getQuery(), requiresWrapper);
+    }
   }
 
   private static void inspectExpr(final Expr expr, final AtomicBoolean requiresWrapper) {

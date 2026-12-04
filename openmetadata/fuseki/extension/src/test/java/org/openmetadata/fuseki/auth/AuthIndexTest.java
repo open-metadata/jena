@@ -14,11 +14,13 @@ package org.openmetadata.fuseki.auth;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import org.apache.jena.atlas.iterator.Iter;
 import org.apache.jena.atlas.lib.tuple.Tuple;
@@ -27,8 +29,11 @@ import org.apache.jena.datatypes.xsd.XSDDatatype;
 import org.apache.jena.graph.Node;
 import org.apache.jena.graph.NodeFactory;
 import org.apache.jena.query.Dataset;
+import org.apache.jena.query.QueryCancelledException;
 import org.apache.jena.query.ReadWrite;
 import org.apache.jena.sparql.core.DatasetGraph;
+import org.apache.jena.sparql.core.DatasetGraphFactory;
+import org.apache.jena.sparql.core.DatasetGraphWrapper;
 import org.apache.jena.sparql.core.Quad;
 import org.apache.jena.tdb2.TDB2Factory;
 import org.apache.jena.tdb2.store.DatasetGraphTDB;
@@ -356,6 +361,51 @@ class AuthIndexTest {
     } finally {
       dataset.close();
     }
+  }
+
+  /** Ownership reaches blank nodes nested under other blank nodes, at any depth. */
+  @Test
+  void nestedBlankNodesInheritTheirOwningEntitysVisibility() {
+    final DatasetGraph dsg = DatasetGraphFactory.createTxnMem();
+    final String table = BASE + "entity/table/a8a8a8a8-a8a8-a8a8-a8a8-a8a8a8a8a8a8";
+    final Node profile = NodeFactory.createBlankNode();
+    final Node columnProfile = NodeFactory.createBlankNode();
+    final Node secret = NodeFactory.createLiteralString("secret");
+    final Quad metric =
+        new Quad(GRAPH, columnProfile, NodeFactory.createURI(OM + "metric"), secret);
+    dsg.add(
+        GRAPH, NodeFactory.createURI(table), NodeFactory.createURI(OM + "hasProfile"), profile);
+    dsg.add(GRAPH, profile, NodeFactory.createURI(OM + "hasColumnProfile"), columnProfile);
+    dsg.add(metric);
+
+    final AuthIndex index = AuthIndex.build(dsg, null);
+
+    assertFalse(index.evaluate(PolicyAst.FALSE).allowsQuad(metric));
+    assertTrue(index.evaluate(new PolicyAst.Attr("type", "table")).allowsQuad(metric));
+  }
+
+  @Test
+  void anExpiredDeadlineAbandonsTheIndexBuild() {
+    final DatasetGraph dsg = DatasetGraphFactory.createTxnMem();
+    for (int row = 0; row < 5000; row++) {
+      add(dsg, BASE + "entity/table/" + row, OM + "hasOwner", BASE + "entity/user/" + row);
+    }
+    final QueryDeadline expired = QueryDeadline.after(0, () -> 0L);
+    final AtomicInteger read = new AtomicInteger();
+    final DatasetGraph counting =
+        new DatasetGraphWrapper(dsg) {
+          @Override
+          public Iterator<Quad> find() {
+            return Iter.map(super.find(), quad -> {
+              read.incrementAndGet();
+              return quad;
+            });
+          }
+        };
+
+    assertThrows(QueryCancelledException.class, () -> AuthIndex.build(counting, null, expired));
+    assertTrue(read.get() < 5000, "the scan ran to the end: " + read.get());
+    assertEquals(10_000, AuthIndex.build(dsg, null, QueryDeadline.NONE).entityCount());
   }
 
   @Test
