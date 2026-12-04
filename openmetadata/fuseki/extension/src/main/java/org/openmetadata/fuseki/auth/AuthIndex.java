@@ -536,6 +536,7 @@ public final class AuthIndex {
               terms.forEach(term -> indexOwner(owner, term));
             }
           });
+      indexSelfAttributes();
       indexComplement("noOwner", entitiesWithOwner, totalEntities);
       indexComplement("noDomain", entitiesWithDomain, totalEntities);
       resolveDomains();
@@ -550,6 +551,27 @@ public final class AuthIndex {
       }
       return new AuthIndex(
           totalEntities, controlledNodes, nodeTable == null ? null : Map.copyOf(nodeIds), inverted);
+    }
+
+    /**
+     * Mirrors {@code ResourceContext}: a user is its own owner, a domain is its own domain and a
+     * service is its own service, so ownership, domain and service conditions decide the same way
+     * for these entities as they do on a direct read.
+     */
+    private void indexSelfAttributes() {
+      entityIds.forEach(
+          (uri, entityId) -> {
+            final EntityUriClassifier.EntityIdentity identity = EntityUriClassifier.parse(uri);
+            final String type = identity.entityType();
+            if ("user".equals(type)) {
+              indexOwner(identity, entityId);
+            } else if ("domain".equals(type)) {
+              addToSetMap(entityDomainUris, entityId, uri);
+              entitiesWithDomain.set(entityId);
+            } else if (type.endsWith("Service")) {
+              addToSetMap(entityServiceUris, entityId, uri);
+            }
+          });
     }
 
     private void indexComplement(
@@ -669,6 +691,13 @@ public final class AuthIndex {
               }
               for (final String tagUri : resourceTagLinks.getOrDefault(serviceUri, Set.of())) {
                 for (final String tagFqn : resolveTagFqns(tagUri)) {
+                  index("svcTag", tagFqn, entityId);
+                }
+              }
+              // A service's own om:policyTagFQN literals are its tags too.
+              final Integer serviceId = entityIds.get(serviceUri);
+              if (serviceId != null) {
+                for (final String tagFqn : entityTagLiterals.getOrDefault(serviceId, Set.of())) {
                   index("svcTag", tagFqn, entityId);
                 }
               }

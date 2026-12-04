@@ -276,6 +276,88 @@ class AuthIndexTest {
     }
   }
 
+  /**
+   * ResourceContext treats a user as its own owner, a domain as its own domain and a service as
+   * its own service; a Deny on those attributes must hide the user, domain or service itself.
+   */
+  @Test
+  void usersDomainsAndServicesCarryTheirOwnAttributes() {
+    final Dataset dataset = TDB2Factory.connectDataset(tempDir.resolve("self").toString());
+    final String alice = BASE + "entity/user/a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1";
+    final String bob = BASE + "entity/user/b2b2b2b2-b2b2-b2b2-b2b2-b2b2b2b2b2b2";
+    final String finance = BASE + "entity/domain/c3c3c3c3-c3c3-c3c3-c3c3-c3c3c3c3c3c3";
+    final String marketing = BASE + "entity/domain/d4d4d4d4-d4d4-d4d4-d4d4-d4d4d4d4d4d4";
+    final String warehouse = BASE + "entity/databaseService/e5e5e5e5-e5e5-e5e5-e5e5-e5e5e5e5e5e5";
+    final String lake = BASE + "entity/storageService/f6f6f6f6-f6f6-f6f6-f6f6-f6f6f6f6f6f6";
+    final String pii = BASE + "entity/tag/07070707-0707-0707-0707-070707070707";
+    try {
+      dataset.begin(ReadWrite.WRITE);
+      try {
+        final DatasetGraph dsg = dataset.asDatasetGraph();
+        addLiteral(dsg, alice, RDFS_LABEL, "alice");
+        addLiteral(dsg, bob, RDFS_LABEL, "bob");
+        addLiteral(dsg, finance, OM + "fullyQualifiedName", "Finance");
+        addLiteral(dsg, marketing, OM + "fullyQualifiedName", "Marketing");
+        addLiteral(dsg, warehouse, OM + "fullyQualifiedName", "warehouse");
+        addLiteral(dsg, warehouse, RDFS_LABEL, "warehouse");
+        addLiteral(dsg, warehouse, OM + "serviceType", "Snowflake");
+        addLiteral(dsg, warehouse, OM + "serviceEnvironment", "Production");
+        add(dsg, warehouse, OM + "hasTag", pii);
+        addLiteral(dsg, pii, OM + "tagFQN", "PII.Sensitive");
+        addLiteral(dsg, lake, OM + "fullyQualifiedName", "lake");
+        addLiteral(dsg, lake, RDFS_LABEL, "lake");
+        addLiteral(dsg, lake, OM + "policyTagFQN", "Tier.Tier1");
+        dataset.commit();
+      } finally {
+        dataset.end();
+      }
+
+      dataset.begin(ReadWrite.READ);
+      try {
+        final DatasetGraph dsg = dataset.asDatasetGraph();
+        final AuthIndex index = AuthIndex.build(dsg, TDBInternal.getDatasetGraphTDB(dsg));
+
+        // Alice's `noOwner() || isOwner()` must not expose Bob, who owns himself.
+        final PolicyAst aliceOwnsOrUnowned =
+            new PolicyAst.Or(
+                List.of(
+                    new PolicyAst.Attr("noOwner", "true"),
+                    new PolicyAst.Attr("owner", "a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1")));
+        assertTrue(index.evaluate(aliceOwnsOrUnowned).allowsUri(alice));
+        assertFalse(index.evaluate(aliceOwnsOrUnowned).allowsUri(bob));
+
+        final AuthIndex.AuthDecision notFinance =
+            index.evaluate(new PolicyAst.Not(new PolicyAst.Attr("domain", "Finance")));
+        assertFalse(notFinance.allowsUri(finance));
+        assertTrue(notFinance.allowsUri(marketing));
+        assertFalse(
+            index
+                .evaluate(new PolicyAst.Not(new PolicyAst.Attr("domainTree", "Finance")))
+                .allowsUri(finance));
+        assertFalse(index.evaluate(new PolicyAst.Attr("noDomain", "true")).allowsUri(finance));
+
+        for (final PolicyAst serviceAttribute :
+            List.of(
+                new PolicyAst.Attr("svcName", "warehouse"),
+                new PolicyAst.Attr("svcType", "snowflake"),
+                new PolicyAst.Attr("svcEnv", "production"),
+                new PolicyAst.Attr("svcTag", "PII.Sensitive"))) {
+          final AuthIndex.AuthDecision denied = index.evaluate(new PolicyAst.Not(serviceAttribute));
+          assertFalse(denied.allowsUri(warehouse), serviceAttribute::toString);
+          assertTrue(denied.allowsUri(lake), serviceAttribute::toString);
+        }
+        assertFalse(
+            index
+                .evaluate(new PolicyAst.Not(new PolicyAst.Attr("svcTag", "Tier.Tier1")))
+                .allowsUri(lake));
+      } finally {
+        dataset.end();
+      }
+    } finally {
+      dataset.close();
+    }
+  }
+
   @Test
   void domainTreePrefixesRespectQuotedSegments() {
     assertEquals(
