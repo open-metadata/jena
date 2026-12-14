@@ -12,6 +12,7 @@
  */
 package org.openmetadata.fuseki.auth;
 
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.BitSet;
 import java.util.Collection;
@@ -24,7 +25,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import org.apache.jena.atlas.iterator.Iter;
 import org.apache.jena.atlas.lib.tuple.Tuple;
@@ -49,6 +49,14 @@ public final class AuthIndex {
   private static final Logger LOG = LoggerFactory.getLogger(AuthIndex.class);
   /** Distinct team sets whose member expansion one snapshot keeps. */
   static final int MAX_TEAM_EXPANSIONS = 256;
+  static final Duration MISMATCH_WARNING_INTERVAL = Duration.ofMinutes(5);
+  private static final Map<List<String>, Long> LAST_MISMATCH_WARNING =
+      new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(final Map.Entry<List<String>, Long> eldest) {
+          return size() > MAX_TEAM_EXPANSIONS;
+        }
+      };
   static final String OM_NS = "https://open-metadata.org/ontology/";
   private static final String PROV_WAS_ATTRIBUTED_TO = "http://www.w3.org/ns/prov#wasAttributedTo";
   private static final String RDFS_LABEL = "http://www.w3.org/2000/01/rdf-schema#label";
@@ -73,9 +81,14 @@ public final class AuthIndex {
   private static final String OM_ENVIRONMENT = OM_NS + "environment";
   private static final String OM_IS_ADMIN = OM_NS + "isAdmin";
   private static final String OM_IS_BOT = OM_NS + "isBot";
-  private static final String OM_MEMBER_OF = OM_NS + "memberOf";
-  private static final Set<String> TEAM_MEMBER_PREDICATES =
-      Set.of(OM_NS + "hasMember", OM_NS + "has");
+  /**
+   * {@code <team> om:has <user>} mirrors OpenMetadata's membership rows edge by edge. A user's
+   * {@code om:memberOf} and a team's {@code om:hasMember} come from entity snapshots that lag a
+   * change made through the other entity, so they are not read as membership.
+   */
+  private static final String OM_HAS = OM_NS + "has";
+  private static final Node KNOWLEDGE_GRAPH =
+      NodeFactory.createURI("https://open-metadata.org/graph/knowledge");
   private static final String USER_TYPE = "user";
   private static final String TEAM_TYPE = "team";
 
@@ -148,8 +161,7 @@ public final class AuthIndex {
    * The member user ids the graph holds for a sorted team set, their digest, and the rows those
    * teams and members own. Computed once per team set and snapshot.
    */
-  private record TeamExpansion(
-      String memberDigest, int memberCount, BitSet owned, AtomicBoolean mismatchLogged) {}
+  private record TeamExpansion(String memberDigest, int memberCount, BitSet owned) {}
 
   /** Mutable state of one evaluation: whether any leaf fell back to its fail-closed bound. */
   private static final class Evaluation {
@@ -239,7 +251,7 @@ public final class AuthIndex {
       result = (BitSet) expansion.owned().clone();
     } else {
       evaluation.inexact = true;
-      logMismatchOnce(teams, expansion);
+      warnAboutMismatch(teams, expansion);
       result = negated ? entitiesWithAnOwner() : ownedByAny(teams);
     }
     return result;
@@ -260,8 +272,7 @@ public final class AuthIndex {
     teams.forEach(team -> members.addAll(teamMembers.getOrDefault(team, Set.of())));
     final BitSet owned = ownedByAny(teams);
     members.forEach(member -> owned.or(lookup("owner", member)));
-    return new TeamExpansion(
-        MembershipDigest.of(members), members.size(), owned, new AtomicBoolean());
+    return new TeamExpansion(MembershipDigest.of(members), members.size(), owned);
   }
 
   private BitSet ownedByAny(final Collection<String> owners) {
@@ -276,14 +287,30 @@ public final class AuthIndex {
     return owned;
   }
 
-  private static void logMismatchOnce(final List<String> teams, final TeamExpansion expansion) {
-    if (expansion.mismatchLogged().compareAndSet(false, true)) {
+  private static void warnAboutMismatch(final List<String> teams, final TeamExpansion expansion) {
+    if (shouldWarnAboutMismatch(teams, System.nanoTime())) {
       LOG.warn(
           "The graph's {} members of {} team(s) starting with {} differ from OpenMetadata's;"
               + " only the teams' own rows match until the graph catches up",
           expansion.memberCount(),
           teams.size(),
           teams.getFirst());
+    }
+  }
+
+  /**
+   * Every write builds a new snapshot, so a per-snapshot warning would repeat on every write while
+   * one team set stays stale: warn once per team set and interval instead.
+   */
+  static boolean shouldWarnAboutMismatch(final List<String> teams, final long nowNanos) {
+    synchronized (LAST_MISMATCH_WARNING) {
+      final Long last = LAST_MISMATCH_WARNING.get(teams);
+      final boolean warn =
+          last == null || nowNanos - last >= MISMATCH_WARNING_INTERVAL.toNanos();
+      if (warn) {
+        LAST_MISMATCH_WARNING.put(teams, nowNanos);
+      }
+      return warn;
     }
   }
 
@@ -524,7 +551,7 @@ public final class AuthIndex {
         final Integer sEntityId = registerIfEntity(sUri);
 
         collectResourceMetadata(sUri, pUri, object);
-        if (object.isURI()) {
+        if (object.isURI() && KNOWLEDGE_GRAPH.equals(quad.getGraph())) {
           collectMembership(sUri, pUri, object.getURI());
         }
         if (object.isURI() && CHILD_TAG_PROPAGATION_PREDICATES.contains(pUri)) {
@@ -557,16 +584,13 @@ public final class AuthIndex {
     }
 
     /**
-     * A user's {@code om:memberOf} a team, or a team's {@code om:hasMember} / {@code om:has} user.
-     * Roles and policies also carry {@code om:memberOf}; only user subjects count.
+     * A team's {@code om:has} user in the knowledge graph. Teams also have roles, policies and
+     * personas; only user objects count. An ontology release cannot change who is a member.
      */
     private void collectMembership(final String sUri, final String pUri, final String oUri) {
-      final boolean memberOf = OM_MEMBER_OF.equals(pUri);
-      if (memberOf || TEAM_MEMBER_PREDICATES.contains(pUri)) {
-        final EntityUriClassifier.EntityIdentity user =
-            EntityUriClassifier.parse(memberOf ? sUri : oUri);
-        final EntityUriClassifier.EntityIdentity team =
-            EntityUriClassifier.parse(memberOf ? oUri : sUri);
+      if (OM_HAS.equals(pUri)) {
+        final EntityUriClassifier.EntityIdentity user = EntityUriClassifier.parse(oUri);
+        final EntityUriClassifier.EntityIdentity team = EntityUriClassifier.parse(sUri);
         if (isOfType(user, USER_TYPE) && isOfType(team, TEAM_TYPE)) {
           addToSetMap(
               teamMembers,

@@ -145,7 +145,7 @@ class PolicyFilteredQueryIT {
     for (int index = 0; index < size; index++) {
       final String member = "00000000-1111-1111-1111-%012x".formatted(index);
       members.add(member);
-      turtle.append("<%sentity/user/%s> om:memberOf <%s> .\n".formatted(BASE, member, team));
+      turtle.append("<%s> om:has <%sentity/user/%s> .\n".formatted(team, BASE, member));
       turtle.append(
           "<%sentity/table/00000000-2222-2222-2222-%012x> om:hasOwner <%sentity/user/%s> ; %s .\n"
               .formatted(BASE, index, BASE, member, NAMED_OWNED));
