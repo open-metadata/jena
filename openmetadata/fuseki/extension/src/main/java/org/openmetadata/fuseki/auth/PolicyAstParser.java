@@ -15,9 +15,11 @@ package org.openmetadata.fuseki.auth;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Strict, RFC-8259-compliant, bounded parser for the canonical JSON Policy AST sent in {@code
@@ -29,17 +31,24 @@ public final class PolicyAstParser {
   public static final int MAX_HEADER_BYTES = 128 * 1024;
   static final int MAX_DEPTH = 64;
   static final int MAX_NODES = 4096;
+  /** OpenMetadata's {@code TeamPolicySnapshot.MAX_SUBTREE_TEAMS}: the most teams one leaf names. */
+  static final int MAX_OWNER_TEAMS = 2_000;
 
   private static final String OP_FIELD = "op";
   private static final String CHILDREN_FIELD = "children";
   private static final String CHILD_FIELD = "child";
   private static final String FAMILY_FIELD = "family";
   private static final String VALUE_FIELD = "value";
+  private static final String TEAMS_FIELD = "teams";
+  private static final String MEMBERS_FIELD = "members";
+  private static final Pattern MEMBER_DIGEST = Pattern.compile("[0-9a-f]{64}");
 
   private static final Set<String> BOOLEAN_FIELDS = Set.of(OP_FIELD);
   private static final Set<String> COMPOSITE_FIELDS = Set.of(OP_FIELD, CHILDREN_FIELD);
   private static final Set<String> NOT_FIELDS = Set.of(OP_FIELD, CHILD_FIELD);
   private static final Set<String> ATTR_FIELDS = Set.of(OP_FIELD, FAMILY_FIELD, VALUE_FIELD);
+  private static final Set<String> OWNER_IN_TEAM_FIELDS =
+      Set.of(OP_FIELD, TEAMS_FIELD, MEMBERS_FIELD);
 
   private static final Set<String> ATTRIBUTE_FAMILIES =
       Set.of(
@@ -139,7 +148,8 @@ public final class PolicyAstParser {
 
     private Object readFieldValue(final String key, final int depth) {
       return switch (key) {
-        case OP_FIELD, FAMILY_FIELD, VALUE_FIELD -> readString();
+        case OP_FIELD, FAMILY_FIELD, VALUE_FIELD, MEMBERS_FIELD -> readString();
+        case TEAMS_FIELD -> readStringArray();
         case CHILD_FIELD -> readNode(depth + 1);
         case CHILDREN_FIELD -> readNodeArray(depth + 1);
         default -> throw new PolicyAstParseException("Unknown Policy AST field '" + key + "'");
@@ -164,6 +174,27 @@ public final class PolicyAstParser {
       }
       expectChar(']');
       return children;
+    }
+
+    private List<String> readStringArray() {
+      expectChar('[');
+      final List<String> values = new ArrayList<>();
+      skipWhitespace();
+      if (peek() != ']') {
+        boolean more = true;
+        while (more) {
+          skipWhitespace();
+          values.add(readString());
+          skipWhitespace();
+          if (peek() == ',') {
+            pos++;
+          } else {
+            more = false;
+          }
+        }
+      }
+      expectChar(']');
+      return values;
     }
 
     @SuppressWarnings("unchecked")
@@ -199,6 +230,11 @@ public final class PolicyAstParser {
           final String value = requireString(fields, VALUE_FIELD);
           yield new PolicyAst.Attr(family, value);
         }
+        case "OWNER_IN_TEAM" -> {
+          requireExactFields(fields, OWNER_IN_TEAM_FIELDS, op);
+          yield new PolicyAst.OwnerInTeam(
+              requireTeams(fields.get(TEAMS_FIELD)), requireMemberDigest(fields));
+        }
         default -> throw new PolicyAstParseException("Unsupported Policy AST operator: " + op);
       };
     }
@@ -209,6 +245,28 @@ public final class PolicyAstParser {
         throw new PolicyAstParseException(
             "Policy AST operator '" + op + "' requires exact fields " + allowed);
       }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> requireTeams(final Object value) {
+      if (!(value instanceof List<?> teams) || teams.isEmpty() || teams.size() > MAX_OWNER_TEAMS) {
+        throw new PolicyAstParseException(
+            "OWNER_IN_TEAM requires between 1 and " + MAX_OWNER_TEAMS + " teams");
+      }
+      final List<String> names = (List<String>) teams;
+      if (names.stream().anyMatch(String::isBlank) || new HashSet<>(names).size() != names.size()) {
+        throw new PolicyAstParseException("OWNER_IN_TEAM teams must be distinct and non-blank");
+      }
+      return names;
+    }
+
+    private static String requireMemberDigest(final Map<String, Object> fields) {
+      final String digest = requireString(fields, MEMBERS_FIELD);
+      if (!MEMBER_DIGEST.matcher(digest).matches()) {
+        throw new PolicyAstParseException(
+            "OWNER_IN_TEAM members must be a lowercase hex SHA-256 digest");
+      }
+      return digest;
     }
 
     private static List<PolicyAst> requireChildren(final List<PolicyAst> children) {

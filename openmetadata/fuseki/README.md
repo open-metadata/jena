@@ -75,7 +75,23 @@ OpenMetadata's `FusekiPolicyAstRenderer`), the extension evaluates it against in
 bitsets synchronized with TDB2 MVCC transactions and enforces visibility at TDB2 `NodeId` scan level
 (falling back to a `DatasetGraphWrapperView` for property paths, `DESCRIBE`, `FROM`/`FROM NAMED`,
 and non-TDB2 datasets). Queries without the header execute unchanged. Support is advertised as
-`X-OpenMetadata-Policy-Ast: 1` on `OPTIONS /<dataset>/data`.
+`X-OpenMetadata-Policy-Ast: 2` on `OPTIONS /<dataset>/data`.
+
+Version 2 adds the `OWNER_IN_TEAM` leaf, which OpenMetadata sends for a large team instead of
+listing every member (open-metadata/OpenMetadata#40591):
+
+```json
+{"op":"OWNER_IN_TEAM","teams":["<team uuid>"],"members":"<sha-256 hex>"}
+```
+
+It selects the rows owned by one of the teams or by one of their member users. Members are the user
+entities linked to a team by `om:memberOf`, `om:hasMember` or `om:has` in the graph, and they are used
+only when they digest to `members`: the lowercase hex SHA-256 of the sorted, lowercased, distinct
+member user ids joined by `\n`, which OpenMetadata computes from its database. When the graph is
+behind, the digests differ and the leaf takes the bound that can only narrow the result (the teams'
+own rows; under a `NOT`, every owned row), logs one warning per team set and snapshot, and the
+response carries `X-OpenMetadata-Policy-Inexact: 1`. A leaf names 1 to 2,000 distinct teams and
+counts as one node.
 
 Expose Fuseki only to the trusted OpenMetadata server and administrators. The header carries
 the server's authorization decision. A caller with direct access can omit it or supply its own.

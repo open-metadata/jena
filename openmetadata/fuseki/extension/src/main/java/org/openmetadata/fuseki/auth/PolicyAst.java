@@ -14,6 +14,7 @@ package org.openmetadata.fuseki.auth;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 /**
  * Canonical Policy AST emitted by OpenMetadata's {@code FusekiPolicyAstRenderer} and evaluated
@@ -60,6 +61,28 @@ public sealed interface PolicyAst {
       if (family.isBlank()) {
         throw new IllegalArgumentException("ATTR family must be non-blank");
       }
+    }
+  }
+
+  /**
+   * The rows owned by one of {@code teams} or by one of their member users. {@code members} is the
+   * {@link MembershipDigest} of the members OpenMetadata read from its database: the graph's own
+   * members are used only when they digest to the same value, so a lagging graph never widens
+   * the result.
+   */
+  record OwnerInTeam(List<String> teams, String members) implements PolicyAst {
+    private static final Pattern DIGEST = Pattern.compile("[0-9a-f]{64}");
+
+    public OwnerInTeam {
+      Objects.requireNonNull(teams, "teams");
+      Objects.requireNonNull(members, "members");
+      if (teams.isEmpty() || teams.stream().anyMatch(team -> team == null || team.isBlank())) {
+        throw new IllegalArgumentException("OWNER_IN_TEAM requires non-blank teams");
+      }
+      if (!DIGEST.matcher(members).matches()) {
+        throw new IllegalArgumentException("OWNER_IN_TEAM members must be 64 lowercase hex digits");
+      }
+      teams = List.copyOf(teams);
     }
   }
 }

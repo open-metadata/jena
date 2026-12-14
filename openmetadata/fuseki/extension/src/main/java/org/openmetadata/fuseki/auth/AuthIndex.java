@@ -14,14 +14,17 @@ package org.openmetadata.fuseki.auth;
 
 import java.util.ArrayDeque;
 import java.util.BitSet;
+import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import org.apache.jena.atlas.iterator.Iter;
 import org.apache.jena.atlas.lib.tuple.Tuple;
@@ -34,6 +37,8 @@ import org.apache.jena.tdb2.store.NodeId;
 import org.apache.jena.tdb2.store.nodetable.NodeTable;
 import org.apache.jena.vocabulary.RDF;
 import org.apache.jena.vocabulary.SKOS;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Immutable in-memory inverted attribute bitset index built over a dataset snapshot. Evaluates
@@ -41,6 +46,9 @@ import org.apache.jena.vocabulary.SKOS;
  * predicate (universal path) and a TDB2 {@link NodeId} tuple predicate (scan-level fast path).
  */
 public final class AuthIndex {
+  private static final Logger LOG = LoggerFactory.getLogger(AuthIndex.class);
+  /** Distinct team sets whose member expansion one snapshot keeps. */
+  static final int MAX_TEAM_EXPANSIONS = 256;
   static final String OM_NS = "https://open-metadata.org/ontology/";
   private static final String PROV_WAS_ATTRIBUTED_TO = "http://www.w3.org/ns/prov#wasAttributedTo";
   private static final String RDFS_LABEL = "http://www.w3.org/2000/01/rdf-schema#label";
@@ -65,6 +73,11 @@ public final class AuthIndex {
   private static final String OM_ENVIRONMENT = OM_NS + "environment";
   private static final String OM_IS_ADMIN = OM_NS + "isAdmin";
   private static final String OM_IS_BOT = OM_NS + "isBot";
+  private static final String OM_MEMBER_OF = OM_NS + "memberOf";
+  private static final Set<String> TEAM_MEMBER_PREDICATES =
+      Set.of(OM_NS + "hasMember", OM_NS + "has");
+  private static final String USER_TYPE = "user";
+  private static final String TEAM_TYPE = "team";
 
   private static final Set<String> TAG_LINK_PREDICATES =
       Set.of(OM_HAS_TAG, OM_HAS_GLOSSARY_TERM, OM_HAS_TIER);
@@ -109,16 +122,38 @@ public final class AuthIndex {
   private final Map<Node, Set<Integer>> controlledNodes;
   private final Map<NodeId, Set<Integer>> controlledNodeIds;
   private final Map<String, Map<String, BitSet>> invertedIndex;
+  private final Map<String, Set<String>> teamMembers;
+  private final Map<List<String>, TeamExpansion> teamExpansions =
+      new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(final Map.Entry<List<String>, TeamExpansion> eldest) {
+          return size() > MAX_TEAM_EXPANSIONS;
+        }
+      };
 
   private AuthIndex(
       final int entityCount,
       final Map<Node, Set<Integer>> controlledNodes,
       final Map<NodeId, Set<Integer>> controlledNodeIds,
-      final Map<String, Map<String, BitSet>> invertedIndex) {
+      final Map<String, Map<String, BitSet>> invertedIndex,
+      final Map<String, Set<String>> teamMembers) {
     this.entityCount = entityCount;
     this.controlledNodes = controlledNodes;
     this.controlledNodeIds = controlledNodeIds;
     this.invertedIndex = invertedIndex;
+    this.teamMembers = teamMembers;
+  }
+
+  /**
+   * The member user ids the graph holds for a sorted team set, their digest, and the rows those
+   * teams and members own. Computed once per team set and snapshot.
+   */
+  private record TeamExpansion(
+      String memberDigest, int memberCount, BitSet owned, AtomicBoolean mismatchLogged) {}
+
+  /** Mutable state of one evaluation: whether any leaf fell back to its fail-closed bound. */
+  private static final class Evaluation {
+    private boolean inexact;
   }
 
   /** Builds a fresh snapshot from the dataset inside the caller's active read transaction. */
@@ -155,20 +190,7 @@ public final class AuthIndex {
   }
 
   public BitSet evaluateBitSet(final PolicyAst ast) {
-    final BitSet result =
-        switch (ast) {
-          case PolicyAst.True ignored -> allEntities();
-          case PolicyAst.False ignored -> new BitSet();
-          case PolicyAst.Attr attr -> lookup(attr.family(), attr.value());
-          case PolicyAst.Not not -> {
-            final BitSet complement = allEntities();
-            complement.andNot(evaluateBitSet(not.child()));
-            yield complement;
-          }
-          case PolicyAst.And and -> evaluateAnd(and.children());
-          case PolicyAst.Or or -> evaluateOr(or.children());
-        };
-    return result;
+    return evaluateBitSet(ast, false, new Evaluation());
   }
 
   public AuthDecision evaluate(final PolicyAst ast) {
@@ -176,9 +198,99 @@ public final class AuthIndex {
     if (ast instanceof PolicyAst.True) {
       decision = AuthDecision.allowAll(this);
     } else {
-      decision = new AuthDecision(this, evaluateBitSet(ast), false);
+      final Evaluation evaluation = new Evaluation();
+      final BitSet allowed = evaluateBitSet(ast, false, evaluation);
+      decision = new AuthDecision(this, allowed, false, evaluation.inexact);
     }
     return decision;
+  }
+
+  /** {@code negated} is true under an odd number of enclosing NOTs. */
+  private BitSet evaluateBitSet(
+      final PolicyAst ast, final boolean negated, final Evaluation evaluation) {
+    final BitSet result =
+        switch (ast) {
+          case PolicyAst.True ignored -> allEntities();
+          case PolicyAst.False ignored -> new BitSet();
+          case PolicyAst.Attr attr -> lookup(attr.family(), attr.value());
+          case PolicyAst.Not not -> {
+            final BitSet complement = allEntities();
+            complement.andNot(evaluateBitSet(not.child(), !negated, evaluation));
+            yield complement;
+          }
+          case PolicyAst.And and -> evaluateAnd(and.children(), negated, evaluation);
+          case PolicyAst.Or or -> evaluateOr(or.children(), negated, evaluation);
+          case PolicyAst.OwnerInTeam leaf -> evaluateOwnerInTeam(leaf, negated, evaluation);
+        };
+    return result;
+  }
+
+  /**
+   * The rows the teams or their members own, when the graph's members digest to the members
+   * OpenMetadata read from its database. Otherwise the graph is behind, and the leaf takes the
+   * bound that can only narrow the result: the teams' own rows, or under a NOT every owned row.
+   */
+  private BitSet evaluateOwnerInTeam(
+      final PolicyAst.OwnerInTeam leaf, final boolean negated, final Evaluation evaluation) {
+    final List<String> teams = canonicalTeams(leaf.teams());
+    final TeamExpansion expansion = expansionOf(teams);
+    final BitSet result;
+    if (expansion.memberDigest().equals(leaf.members())) {
+      result = (BitSet) expansion.owned().clone();
+    } else {
+      evaluation.inexact = true;
+      logMismatchOnce(teams, expansion);
+      result = negated ? entitiesWithAnOwner() : ownedByAny(teams);
+    }
+    return result;
+  }
+
+  private static List<String> canonicalTeams(final List<String> teams) {
+    return teams.stream().map(team -> team.toLowerCase(Locale.ROOT)).distinct().sorted().toList();
+  }
+
+  private TeamExpansion expansionOf(final List<String> teams) {
+    synchronized (teamExpansions) {
+      return teamExpansions.computeIfAbsent(teams, this::expand);
+    }
+  }
+
+  private TeamExpansion expand(final List<String> teams) {
+    final Set<String> members = new HashSet<>();
+    teams.forEach(team -> members.addAll(teamMembers.getOrDefault(team, Set.of())));
+    final BitSet owned = ownedByAny(teams);
+    members.forEach(member -> owned.or(lookup("owner", member)));
+    return new TeamExpansion(
+        MembershipDigest.of(members), members.size(), owned, new AtomicBoolean());
+  }
+
+  private BitSet ownedByAny(final Collection<String> owners) {
+    final BitSet owned = new BitSet(entityCount);
+    owners.forEach(owner -> owned.or(lookup("owner", owner)));
+    return owned;
+  }
+
+  private BitSet entitiesWithAnOwner() {
+    final BitSet owned = allEntities();
+    owned.andNot(lookup("noOwner", "true"));
+    return owned;
+  }
+
+  private static void logMismatchOnce(final List<String> teams, final TeamExpansion expansion) {
+    if (expansion.mismatchLogged().compareAndSet(false, true)) {
+      LOG.warn(
+          "The graph's {} members of {} team(s) starting with {} differ from OpenMetadata's;"
+              + " only the teams' own rows match until the graph catches up",
+          expansion.memberCount(),
+          teams.size(),
+          teams.getFirst());
+    }
+  }
+
+  int teamExpansionCount() {
+    synchronized (teamExpansions) {
+      return teamExpansions.size();
+    }
   }
 
   boolean isUriAllowed(final String uri, final BitSet allowed) {
@@ -226,10 +338,11 @@ public final class AuthIndex {
     return !owners.isEmpty();
   }
 
-  private BitSet evaluateAnd(final List<PolicyAst> children) {
+  private BitSet evaluateAnd(
+      final List<PolicyAst> children, final boolean negated, final Evaluation evaluation) {
     BitSet acc = null;
     for (final PolicyAst child : children) {
-      final BitSet next = evaluateBitSet(child);
+      final BitSet next = evaluateBitSet(child, negated, evaluation);
       if (acc == null) {
         acc = next;
       } else {
@@ -242,10 +355,11 @@ public final class AuthIndex {
     return acc == null ? new BitSet() : acc;
   }
 
-  private BitSet evaluateOr(final List<PolicyAst> children) {
+  private BitSet evaluateOr(
+      final List<PolicyAst> children, final boolean negated, final Evaluation evaluation) {
     final BitSet acc = new BitSet(entityCount);
     for (final PolicyAst child : children) {
-      acc.or(evaluateBitSet(child));
+      acc.or(evaluateBitSet(child, negated, evaluation));
       if (acc.cardinality() == entityCount) {
         break;
       }
@@ -277,15 +391,29 @@ public final class AuthIndex {
     private final AuthIndex index;
     private final BitSet allowed;
     private final boolean allowAll;
+    private final boolean inexact;
 
-    private AuthDecision(final AuthIndex index, final BitSet allowed, final boolean allowAll) {
+    private AuthDecision(
+        final AuthIndex index,
+        final BitSet allowed,
+        final boolean allowAll,
+        final boolean inexact) {
       this.index = index;
       this.allowed = allowed;
       this.allowAll = allowAll;
+      this.inexact = inexact;
     }
 
     private static AuthDecision allowAll(final AuthIndex index) {
-      return new AuthDecision(index, null, true);
+      return new AuthDecision(index, null, true, false);
+    }
+
+    /**
+     * True when an {@code OWNER_IN_TEAM} leaf found the graph's members out of date and fell back
+     * to a narrower bound, so rows OpenMetadata would allow may be missing.
+     */
+    public boolean isInexact() {
+      return inexact;
     }
 
     public boolean isAllowAll() {
@@ -361,6 +489,7 @@ public final class AuthIndex {
     private final Map<Integer, Set<String>> entityServiceUris = new HashMap<>();
 
     private final Map<String, Set<String>> childTagChildren = new HashMap<>();
+    private final Map<String, Set<String>> teamMembers = new HashMap<>();
     private static final int UNRESOLVED_OWNER = -1;
     private final Map<Node, Set<Node>> ownedChildren = new HashMap<>();
     private final Set<Node> restrictedNodes = new HashSet<>();
@@ -395,6 +524,9 @@ public final class AuthIndex {
         final Integer sEntityId = registerIfEntity(sUri);
 
         collectResourceMetadata(sUri, pUri, object);
+        if (object.isURI()) {
+          collectMembership(sUri, pUri, object.getURI());
+        }
         if (object.isURI() && CHILD_TAG_PROPAGATION_PREDICATES.contains(pUri)) {
           addToSetMap(childTagChildren, sUri, object.getURI());
         }
@@ -422,6 +554,31 @@ public final class AuthIndex {
           ownedChildren.computeIfAbsent(subject, ignored -> new HashSet<>()).add(object);
         }
       }
+    }
+
+    /**
+     * A user's {@code om:memberOf} a team, or a team's {@code om:hasMember} / {@code om:has} user.
+     * Roles and policies also carry {@code om:memberOf}; only user subjects count.
+     */
+    private void collectMembership(final String sUri, final String pUri, final String oUri) {
+      final boolean memberOf = OM_MEMBER_OF.equals(pUri);
+      if (memberOf || TEAM_MEMBER_PREDICATES.contains(pUri)) {
+        final EntityUriClassifier.EntityIdentity user =
+            EntityUriClassifier.parse(memberOf ? sUri : oUri);
+        final EntityUriClassifier.EntityIdentity team =
+            EntityUriClassifier.parse(memberOf ? oUri : sUri);
+        if (isOfType(user, USER_TYPE) && isOfType(team, TEAM_TYPE)) {
+          addToSetMap(
+              teamMembers,
+              team.entityId().toLowerCase(Locale.ROOT),
+              user.entityId().toLowerCase(Locale.ROOT));
+        }
+      }
+    }
+
+    private static boolean isOfType(
+        final EntityUriClassifier.EntityIdentity identity, final String type) {
+      return identity != null && type.equals(identity.entityType());
     }
 
     private void registerResource(final Node node) {
@@ -575,7 +732,11 @@ public final class AuthIndex {
         controlledNodes.forEach(this::registerNodeId);
       }
       return new AuthIndex(
-          totalEntities, controlledNodes, nodeTable == null ? null : Map.copyOf(nodeIds), inverted);
+          totalEntities,
+          controlledNodes,
+          nodeTable == null ? null : Map.copyOf(nodeIds),
+          inverted,
+          Map.copyOf(teamMembers));
     }
 
     /**

@@ -12,6 +12,7 @@
  */
 package org.openmetadata.fuseki.auth;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -40,6 +41,13 @@ class PolicyFilteredQueryTest {
     assertFalse(needsWrapper("SELECT ?t WHERE { ?t a <urn:T> SEMIJOIN { " + TRIPLE + " } }"));
     assertFalse(needsWrapper("SELECT ?t WHERE { ?t a <urn:T> ANTIJOIN { " + TRIPLE + " } }"));
     assertFalse(needsWrapper("SELECT ?t ?v WHERE { ?t a <urn:T> UNFOLD(\"a\" AS ?v) }"));
+  }
+
+  /** Version 2 understands OWNER_IN_TEAM; OpenMetadata sends that leaf only to such a server. */
+  @Test
+  void advertisesTheOwnerInTeamProtocolVersion() {
+    assertEquals("2", PolicyFilteredQuery.POLICY_AST_PROTOCOL_VERSION);
+    assertEquals("X-OpenMetadata-Policy-Inexact", PolicyFilteredQuery.POLICY_INEXACT_HEADER);
   }
 
   private static boolean needsWrapper(final String sparql) {

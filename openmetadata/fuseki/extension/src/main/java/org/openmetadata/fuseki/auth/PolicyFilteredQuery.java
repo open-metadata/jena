@@ -68,7 +68,13 @@ import org.apache.jena.tdb2.sys.TDBInternal;
 public final class PolicyFilteredQuery extends SPARQL_QueryDataset {
   public static final String POLICY_AST_HEADER = "X-OpenMetadata-Policy-Ast";
   public static final String POLICY_AST_CAPABILITY_HEADER = "X-OpenMetadata-Policy-Ast";
-  public static final String POLICY_AST_PROTOCOL_VERSION = "1";
+  /** Version 2 adds the {@code OWNER_IN_TEAM} leaf. */
+  public static final String POLICY_AST_PROTOCOL_VERSION = "2";
+  /**
+   * Sent with value {@code 1} when the graph's team members differed from OpenMetadata's, so the
+   * result may miss rows the caller may read.
+   */
+  public static final String POLICY_INEXACT_HEADER = "X-OpenMetadata-Policy-Inexact";
 
   private static final String ATTR_POLICY_AST = PolicyFilteredQuery.class.getName() + ".policyAst";
   private static final String ATTR_TDB_DECISION =
@@ -127,6 +133,9 @@ public final class PolicyFilteredQuery extends SPARQL_QueryDataset {
               QueryDeadline.forRequest(
                   action.getRequestParameter("timeout"), action.getContext()));
       final AuthIndex.AuthDecision decision = authIndex.evaluate(policyAst);
+      if (decision.isInexact()) {
+        action.setResponseHeader(POLICY_INEXACT_HEADER, "1");
+      }
       if (decision.isAllowAll()) {
         result = base;
       } else if (canUseTdbNodeIdFilter(authIndex, targetDataset, resolvedQuery)) {

@@ -24,6 +24,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -127,6 +128,56 @@ class PolicyFilteredQueryIT {
     assertEquals(
         PolicyFilteredQuery.POLICY_AST_PROTOCOL_VERSION,
         response.headers().firstValue(BoundedGraphStore.POLICY_AST_HEADER).orElseThrow());
+  }
+
+  /**
+   * A team over the listed form's 2,000-member cap: with the digest of its database members the
+   * header stays small and returns the member-owned rows; with a stale digest only the team's own
+   * rows come back and the response says the result is inexact.
+   */
+  @Test
+  void ownerInTeamExpandsMembersOverHttpAndFlagsAStaleDigest() throws Exception {
+    final String team = BASE + "entity/team/00000000-0000-0000-0000-00000000aaaa";
+    final String teamId = "00000000-0000-0000-0000-00000000aaaa";
+    final int size = 5_000;
+    final List<String> members = new ArrayList<>();
+    final StringBuilder turtle = new StringBuilder("@prefix om: <" + OM + "> .\n");
+    for (int index = 0; index < size; index++) {
+      final String member = "00000000-1111-1111-1111-%012x".formatted(index);
+      members.add(member);
+      turtle.append("<%sentity/user/%s> om:memberOf <%s> .\n".formatted(BASE, member, team));
+      turtle.append(
+          "<%sentity/table/00000000-2222-2222-2222-%012x> om:hasOwner <%sentity/user/%s> ; %s .\n"
+              .formatted(BASE, index, BASE, member, NAMED_OWNED));
+    }
+    turtle.append(
+        "<%sentity/table/00000000-3333-3333-3333-000000000000> om:hasOwner <%s> ; %s .\n"
+            .formatted(BASE, team, NAMED_OWNED));
+    uploadTurtle("/om", turtle.toString());
+    final String owned = "SELECT ?t WHERE { ?t <" + OM + "name> \"owned\" }";
+
+    final String exact = ownerInTeam(teamId, MembershipDigest.of(members));
+    final HttpResponse<String> current = rawQuery("/om", owned, exact);
+    assertTrue(exact.length() < 300, exact);
+    assertEquals(200, current.statusCode(), current.body());
+    assertEquals(size + 1, extractColumn(current.body(), "t").size());
+    assertTrue(current.headers().firstValue(PolicyFilteredQuery.POLICY_INEXACT_HEADER).isEmpty());
+
+    final HttpResponse<String> stale =
+        rawQuery("/om", owned, ownerInTeam(teamId, MembershipDigest.of(members.subList(1, size))));
+    assertEquals(200, stale.statusCode(), stale.body());
+    assertEquals(
+        Set.of(BASE + "entity/table/00000000-3333-3333-3333-000000000000"),
+        extractColumn(stale.body(), "t"));
+    assertEquals(
+        "1", stale.headers().firstValue(PolicyFilteredQuery.POLICY_INEXACT_HEADER).orElseThrow());
+  }
+
+  private static final String NAMED_OWNED = "om:name \"owned\"";
+
+  private static String ownerInTeam(final String teamId, final String digest) {
+    return "{\"op\":\"OWNER_IN_TEAM\",\"teams\":[\"%s\"],\"members\":\"%s\"}"
+        .formatted(teamId, digest);
   }
 
   @Test
