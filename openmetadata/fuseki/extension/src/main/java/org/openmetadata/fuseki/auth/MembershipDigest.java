@@ -18,6 +18,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Collection;
 import java.util.HexFormat;
 import java.util.Locale;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -26,7 +27,14 @@ import java.util.stream.Collectors;
  * computes the same value; both pin one shared test vector.
  */
 public final class MembershipDigest {
+  private static final Pattern FORM = Pattern.compile("[0-9a-f]{64}");
+
   private MembershipDigest() {}
+
+  /** Whether {@code value} has the form {@link #of} produces: 64 lowercase hex digits. */
+  public static boolean isDigest(final String value) {
+    return value != null && FORM.matcher(value).matches();
+  }
 
   public static String of(final Collection<String> userIds) {
     final String canonical =

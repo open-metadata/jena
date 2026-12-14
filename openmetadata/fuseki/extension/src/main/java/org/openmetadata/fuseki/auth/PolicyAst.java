@@ -14,7 +14,6 @@ package org.openmetadata.fuseki.auth;
 
 import java.util.List;
 import java.util.Objects;
-import java.util.regex.Pattern;
 
 /**
  * Canonical Policy AST emitted by OpenMetadata's {@code FusekiPolicyAstRenderer} and evaluated
@@ -71,15 +70,13 @@ public sealed interface PolicyAst {
    * the result.
    */
   record OwnerInTeam(List<String> teams, String members) implements PolicyAst {
-    private static final Pattern DIGEST = Pattern.compile("[0-9a-f]{64}");
-
     public OwnerInTeam {
       Objects.requireNonNull(teams, "teams");
       Objects.requireNonNull(members, "members");
       if (teams.isEmpty() || teams.stream().anyMatch(team -> team == null || team.isBlank())) {
         throw new IllegalArgumentException("OWNER_IN_TEAM requires non-blank teams");
       }
-      if (!DIGEST.matcher(members).matches()) {
+      if (!MembershipDigest.isDigest(members)) {
         throw new IllegalArgumentException("OWNER_IN_TEAM members must be 64 lowercase hex digits");
       }
       teams = List.copyOf(teams);

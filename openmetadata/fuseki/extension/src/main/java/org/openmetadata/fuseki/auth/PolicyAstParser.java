@@ -19,7 +19,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Pattern;
 
 /**
  * Strict, RFC-8259-compliant, bounded parser for the canonical JSON Policy AST sent in {@code
@@ -41,7 +40,6 @@ public final class PolicyAstParser {
   private static final String VALUE_FIELD = "value";
   private static final String TEAMS_FIELD = "teams";
   private static final String MEMBERS_FIELD = "members";
-  private static final Pattern MEMBER_DIGEST = Pattern.compile("[0-9a-f]{64}");
 
   private static final Set<String> BOOLEAN_FIELDS = Set.of(OP_FIELD);
   private static final Set<String> COMPOSITE_FIELDS = Set.of(OP_FIELD, CHILDREN_FIELD);
@@ -262,7 +260,7 @@ public final class PolicyAstParser {
 
     private static String requireMemberDigest(final Map<String, Object> fields) {
       final String digest = requireString(fields, MEMBERS_FIELD);
-      if (!MEMBER_DIGEST.matcher(digest).matches()) {
+      if (!MembershipDigest.isDigest(digest)) {
         throw new PolicyAstParseException(
             "OWNER_IN_TEAM members must be a lowercase hex SHA-256 digest");
       }
