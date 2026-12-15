@@ -126,13 +126,11 @@ public final class PolicyFilteredQuery extends SPARQL_QueryDataset {
       final DatasetGraph baseDataset = action.getActiveDSG();
       final DatasetGraph targetDataset = base.getLeft();
       final Query resolvedQuery = base.getRight() != null ? base.getRight() : query;
+      final QueryDeadline deadline =
+          QueryDeadline.forRequest(action.getRequestParameter("timeout"), action.getContext());
       final AuthIndex authIndex =
-          registry.getOrBuild(
-              action.getDatasetName(),
-              baseDataset,
-              QueryDeadline.forRequest(
-                  action.getRequestParameter("timeout"), action.getContext()));
-      final AuthIndex.AuthDecision decision = authIndex.evaluate(policyAst);
+          registry.getOrBuild(action.getDatasetName(), baseDataset, deadline);
+      final AuthIndex.AuthDecision decision = authIndex.evaluate(policyAst, deadline);
       if (decision.isInexact()) {
         action.setResponseHeader(POLICY_INEXACT_HEADER, "1");
       }

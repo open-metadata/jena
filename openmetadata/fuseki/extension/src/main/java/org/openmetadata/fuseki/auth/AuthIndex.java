@@ -25,11 +25,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
 import org.apache.jena.atlas.iterator.Iter;
 import org.apache.jena.atlas.lib.tuple.Tuple;
 import org.apache.jena.graph.Node;
 import org.apache.jena.graph.NodeFactory;
+import org.apache.jena.query.QueryCancelledException;
 import org.apache.jena.sparql.core.DatasetGraph;
 import org.apache.jena.sparql.core.Quad;
 import org.apache.jena.tdb2.store.DatasetGraphTDB;
@@ -131,15 +136,26 @@ public final class AuthIndex {
   /** Checks the deadline once every 4096 quads, which costs nothing measurable per quad. */
   private static final long DEADLINE_CHECK_INTERVAL = 4095;
 
+  /**
+   * Checks the deadline once every 64 members during an expansion: one OR reads up to {@code
+   * entityCount / 64} words, about 1.5 ms per 64 members at a million entities.
+   */
+  private static final long EXPANSION_DEADLINE_CHECK_INTERVAL = 63;
+
   private final int entityCount;
   private final Map<Node, Set<Integer>> controlledNodes;
   private final Map<NodeId, Set<Integer>> controlledNodeIds;
   private final Map<String, Map<String, BitSet>> invertedIndex;
   private final Map<String, Set<String>> teamMembers;
-  private final Map<List<String>, TeamExpansion> teamExpansions =
+  /**
+   * One future per team set: the lock guards only this map, so expanding one team set does not
+   * hold up reads of another, and a second read of the same set waits for the expansion in flight.
+   */
+  private final Map<List<String>, CompletableFuture<TeamExpansion>> teamExpansions =
       new LinkedHashMap<>(16, 0.75f, true) {
         @Override
-        protected boolean removeEldestEntry(final Map.Entry<List<String>, TeamExpansion> eldest) {
+        protected boolean removeEldestEntry(
+            final Map.Entry<List<String>, CompletableFuture<TeamExpansion>> eldest) {
           return size() > MAX_TEAM_EXPANSIONS;
         }
       };
@@ -165,7 +181,12 @@ public final class AuthIndex {
 
   /** Mutable state of one evaluation: whether any leaf fell back to its fail-closed bound. */
   private static final class Evaluation {
+    private final QueryDeadline deadline;
     private boolean inexact;
+
+    private Evaluation(final QueryDeadline deadline) {
+      this.deadline = deadline;
+    }
   }
 
   /** Builds a fresh snapshot from the dataset inside the caller's active read transaction. */
@@ -202,15 +223,20 @@ public final class AuthIndex {
   }
 
   public BitSet evaluateBitSet(final PolicyAst ast) {
-    return evaluateBitSet(ast, false, new Evaluation());
+    return evaluateBitSet(ast, false, new Evaluation(QueryDeadline.NONE));
   }
 
   public AuthDecision evaluate(final PolicyAst ast) {
+    return evaluate(ast, QueryDeadline.NONE);
+  }
+
+  /** As {@link #evaluate(PolicyAst)}, giving up a team set's expansion at {@code deadline}. */
+  AuthDecision evaluate(final PolicyAst ast, final QueryDeadline deadline) {
     final AuthDecision decision;
     if (ast instanceof PolicyAst.True) {
       decision = AuthDecision.allowAll(this);
     } else {
-      final Evaluation evaluation = new Evaluation();
+      final Evaluation evaluation = new Evaluation(deadline);
       final BitSet allowed = evaluateBitSet(ast, false, evaluation);
       decision = new AuthDecision(this, allowed, false, evaluation.inexact);
     }
@@ -245,7 +271,7 @@ public final class AuthIndex {
   private BitSet evaluateOwnerInTeam(
       final PolicyAst.OwnerInTeam leaf, final boolean negated, final Evaluation evaluation) {
     final List<String> teams = canonicalTeams(leaf.teams());
-    final TeamExpansion expansion = expansionOf(teams);
+    final TeamExpansion expansion = expansionOf(teams, evaluation.deadline);
     final BitSet result;
     if (expansion.memberDigest().equals(leaf.members())) {
       result = (BitSet) expansion.owned().clone();
@@ -261,24 +287,106 @@ public final class AuthIndex {
     return teams.stream().map(team -> team.toLowerCase(Locale.ROOT)).distinct().sorted().toList();
   }
 
-  private TeamExpansion expansionOf(final List<String> teams) {
+  /**
+   * The cached expansion, or this read's own. A read that finds another read's expansion in flight
+   * waits for it until its own deadline; if that one was cancelled, it expands the set itself.
+   */
+  private TeamExpansion expansionOf(final List<String> teams, final QueryDeadline deadline) {
+    TeamExpansion expansion = null;
+    while (expansion == null) {
+      final ExpansionClaim claim = claim(teams);
+      expansion =
+          claim.owned()
+              ? expandAndPublish(teams, claim.future(), deadline)
+              : awaitExpansion(claim.future(), deadline);
+    }
+    return expansion;
+  }
+
+  private record ExpansionClaim(CompletableFuture<TeamExpansion> future, boolean owned) {}
+
+  private ExpansionClaim claim(final List<String> teams) {
     synchronized (teamExpansions) {
-      return teamExpansions.computeIfAbsent(teams, this::expand);
+      final CompletableFuture<TeamExpansion> existing = teamExpansions.get(teams);
+      final ExpansionClaim claim;
+      if (existing == null) {
+        final CompletableFuture<TeamExpansion> created = new CompletableFuture<>();
+        teamExpansions.put(teams, created);
+        claim = new ExpansionClaim(created, true);
+      } else {
+        claim = new ExpansionClaim(existing, false);
+      }
+      return claim;
     }
   }
 
-  private TeamExpansion expand(final List<String> teams) {
+  /** A failed expansion, a cancelled one among them, is not cached: the next read starts over. */
+  private TeamExpansion expandAndPublish(
+      final List<String> teams,
+      final CompletableFuture<TeamExpansion> future,
+      final QueryDeadline deadline) {
+    try {
+      final TeamExpansion expansion = expand(teams, deadline);
+      future.complete(expansion);
+      return expansion;
+    } catch (RuntimeException | Error failure) {
+      synchronized (teamExpansions) {
+        teamExpansions.remove(teams, future);
+      }
+      future.completeExceptionally(failure);
+      throw failure;
+    }
+  }
+
+  /** Null when the expansion this read waited for failed, so the caller claims the set again. */
+  private static TeamExpansion awaitExpansion(
+      final CompletableFuture<TeamExpansion> future, final QueryDeadline deadline) {
+    TeamExpansion expansion;
+    try {
+      expansion = future.get(Math.max(0, deadline.remainingNanos()), TimeUnit.NANOSECONDS);
+    } catch (ExecutionException failed) {
+      expansion = null;
+    } catch (TimeoutException timedOut) {
+      throw new QueryCancelledException();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new QueryCancelledException();
+    }
+    return expansion;
+  }
+
+  /**
+   * ORs each member's stored owner bitset into one accumulator, without copying it, and checks the
+   * deadline every {@code EXPANSION_DEADLINE_CHECK_INTERVAL + 1} members.
+   */
+  private TeamExpansion expand(final List<String> teams, final QueryDeadline deadline) {
+    deadline.check();
     final Set<String> members = new HashSet<>();
     teams.forEach(team -> members.addAll(teamMembers.getOrDefault(team, Set.of())));
     final BitSet owned = ownedByAny(teams);
-    members.forEach(member -> owned.or(lookup("owner", member)));
+    long ored = 0;
+    for (final String member : members) {
+      if ((++ored & EXPANSION_DEADLINE_CHECK_INTERVAL) == 0) {
+        deadline.check();
+      }
+      orOwnedBy(owned, member);
+    }
     return new TeamExpansion(MembershipDigest.of(members), members.size(), owned);
   }
 
   private BitSet ownedByAny(final Collection<String> owners) {
     final BitSet owned = new BitSet(entityCount);
-    owners.forEach(owner -> owned.or(lookup("owner", owner)));
+    owners.forEach(owner -> orOwnedBy(owned, owner));
     return owned;
+  }
+
+  /** The stored bitset is shared by every evaluation of this snapshot, so it is only read. */
+  private void orOwnedBy(final BitSet target, final String owner) {
+    final Map<String, BitSet> owners = invertedIndex.get("owner");
+    final BitSet stored = owners == null ? null : owners.get(owner);
+    if (stored != null) {
+      target.or(stored);
+    }
   }
 
   private BitSet entitiesWithAnOwner() {
