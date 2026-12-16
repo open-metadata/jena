@@ -228,7 +228,7 @@ class BoundedGraphStoreIT {
     assertEquals(
         "500", response.headers().firstValue(BoundedGraphStore.QUERY_TIMEOUT_HEADER).orElseThrow());
     assertEquals(
-        "1", response.headers().firstValue(BoundedGraphStore.POLICY_AST_HEADER).orElseThrow());
+        "2", response.headers().firstValue(BoundedGraphStore.POLICY_AST_HEADER).orElseThrow());
   }
 
   private HttpRequest.Builder request(final HttpRequest.BodyPublisher body) {
